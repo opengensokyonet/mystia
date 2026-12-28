@@ -1,0 +1,22 @@
+[package]
+name = "mystia_wire"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Wire format for Media over QUIC Transport (draft-ietf-moq-transport-23)"
+
+[features]
+default = []
+std = ["bytes/std", "snafu/std", "nitori_io/std", "nitori_call/std"]
+
+[dependencies]
+bytes.workspace = true
+nitori_bytes.workspace = true
+nitori_call.workspace = true
+nitori_codec.workspace = true
+nitori_hetero.workspace = true
+nitori_io.workspace = true
+nitori_iter.workspace = true
+nitori_tlv.workspace = true
+snafu.workspace = true

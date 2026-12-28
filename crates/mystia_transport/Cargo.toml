@@ -1,0 +1,16 @@
+[package]
+name = "mystia_transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Protocol-neutral stream and datagram session transport traits"
+
+[features]
+default = []
+std = ["bytes/std", "snafu/std", "nitori_io/std"]
+
+[dependencies]
+bytes.workspace = true
+nitori_io.workspace = true
+snafu.workspace = true
