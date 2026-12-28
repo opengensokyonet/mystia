@@ -12,5 +12,6 @@ std = ["bytes/std", "snafu/std", "nitori_io/std"]
 
 [dependencies]
 bytes.workspace = true
+nitori_call.workspace = true
 nitori_io.workspace = true
 snafu.workspace = true

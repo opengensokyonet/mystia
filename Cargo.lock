@@ -62,6 +62,7 @@ name = "mystia_transport"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "nitori_call",
  "nitori_io",
  "snafu",
 ]
@@ -72,6 +73,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "mystia_transport",
+ "nitori_call",
  "nitori_io",
  "nitori_sync",
  "snafu",
@@ -87,7 +89,6 @@ dependencies = [
  "nitori_codec",
  "nitori_hetero",
  "nitori_io",
- "nitori_iter",
  "nitori_tlv",
  "snafu",
 ]
@@ -189,11 +190,6 @@ dependencies = [
  "pin-project-lite",
  "snafu",
 ]
-
-[[package]]
-name = "nitori_iter"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=a17d30a1b16e83c30a168e2d8cb42613a31b0113#a17d30a1b16e83c30a168e2d8cb42613a31b0113"
 
 [[package]]
 name = "nitori_sync"

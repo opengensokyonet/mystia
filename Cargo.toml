@@ -25,7 +25,6 @@ nitori_driver = { version = "0.0.0", git = "https://github.com/opengensokyonet/n
 nitori_driver_timer = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "a17d30a1b16e83c30a168e2d8cb42613a31b0113", default-features = false }
 nitori_hetero = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "a17d30a1b16e83c30a168e2d8cb42613a31b0113", default-features = false }
 nitori_io = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "a17d30a1b16e83c30a168e2d8cb42613a31b0113", default-features = false }
-nitori_iter = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "a17d30a1b16e83c30a168e2d8cb42613a31b0113", default-features = false }
 nitori_sync = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "a17d30a1b16e83c30a168e2d8cb42613a31b0113", default-features = false }
 nitori_tlv = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "a17d30a1b16e83c30a168e2d8cb42613a31b0113" }
 mystia_wire = { path = "crates/mystia_wire" }
