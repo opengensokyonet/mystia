@@ -168,3 +168,8 @@ impl<'x, S: ReceiverAccess<Family: Write<(), Report: Combine>>> EncodeOn<&'x mut
 // The Direct family derives AtEnd and ExactLen from KnownLen.
 nitori_call::direct_receiver!(impl [] for VarInt);
 nitori_call::direct_receiver!(impl [] for VarIntField<u64>);
+
+/// Consume a complete integer prefix, leaving the cursor unchanged on short input.
+pub fn decode_prefix(input: &mut impl crate::Binary) -> Result<u64, crate::WireError> {
+    crate::fields::header(input, |cursor| crate::fields::number(cursor))
+}

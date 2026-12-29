@@ -115,6 +115,12 @@ pub enum CloseError {
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
 #[snafu(module)]
 pub enum MemoryError {
+    /// A reset was refused before changing the stream.
+    ResetRefused,
+    /// A FIN was refused before changing the stream.
+    FinishRefused,
+    /// Injected acknowledgement failure.
+    AckFailed,
     /// No further admission on this session.
     Closed {
         /// The shutdown cause observed when the operation failed.
@@ -173,6 +179,9 @@ type Result<T> = core::result::Result<T, MemoryError>;
 type Both = BidirectionalStream<MemoryReceive, MemorySend>;
 #[derive(Default)]
 struct Side {
+    fail_reset: bool,
+    fail_finish: bool,
+    fail_ack: bool,
     incoming: [VecDeque<u64>; 2],
     used: [usize; 2],
     buffered: usize,
@@ -328,6 +337,18 @@ pub fn pair(config: Config) -> Pair {
     }
 }
 impl MemoryTransport {
+    /// Refuse the next FIN before changing the stream.
+    pub fn fail_next_finish(&self) {
+        self.shared.with(|s| s.sides[self.side].fail_finish = true)
+    }
+    /// Fail the next outgoing stream reset without applying it.
+    pub fn fail_next_reset(&self) {
+        self.shared.with(|s| s.sides[self.side].fail_reset = true)
+    }
+    /// Fail the next acknowledgement poll without changing the session.
+    pub fn fail_next_ack(&self) {
+        self.shared.with(|s| s.sides[self.side].fail_ack = true)
+    }
     /// Insert subsequent arrivals at the front of this endpoint's accept
     /// queues. Stream IDs and byte order within each stream are unchanged.
     pub fn reverse_streams(&self, reverse: bool) {

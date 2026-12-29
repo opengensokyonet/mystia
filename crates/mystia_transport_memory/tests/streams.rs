@@ -599,3 +599,81 @@ fn written_close_cannot_be_replaced_before_driver_completion() {
         }
     );
 }
+
+#[test]
+fn terminal_operations_are_idempotent_but_failures_are_not_success() {
+    let Pair {
+        first: a,
+        second: b,
+    } = pair(Config::default());
+    let mut tx = ready(a.open_unidirectional()).unwrap();
+    let mut rx = ready(b.accept_unidirectional()).unwrap();
+    rx.stop_sending(3).unwrap();
+    rx.stop_sending(4).unwrap();
+    assert_eq!(ready(tx.stopped()), Observation::Application(3));
+    a.fail_next_reset();
+    assert_eq!(tx.reset(5), Err(MemoryError::ResetRefused));
+    tx.reset(5).unwrap();
+    tx.reset(6).unwrap();
+    assert_eq!(
+        ready(tx.all_data_committed()),
+        Ok(CommittedEnd::Reset {
+            code: 5,
+            app_offset: 0
+        })
+    );
+    let mut tx = ready(a.open_unidirectional()).unwrap();
+    let mut rx = ready(b.accept_unidirectional()).unwrap();
+    tx.finish().unwrap();
+    rx.stop_sending(7).unwrap();
+    tx.reset(8).unwrap();
+    assert_eq!(ready(tx.all_data_committed()), Ok(CommittedEnd::Fin));
+}
+
+#[test]
+fn closed_session_still_reports_errors_for_terminal_directions() {
+    let Pair {
+        first: a,
+        second: b,
+    } = pair(Config::default());
+    let mut tx = ready(a.open_unidirectional()).unwrap();
+    let mut rx = ready(b.accept_unidirectional()).unwrap();
+    tx.finish().unwrap();
+    rx.stop_sending(1).unwrap();
+    ready(a.close(7, Bytes::new())).unwrap();
+    assert!(matches!(tx.reset(2), Err(MemoryError::Closed { .. })));
+    assert!(matches!(
+        rx.stop_sending(2),
+        Err(MemoryError::Closed { .. })
+    ));
+}
+#[test]
+fn stop_releases_unread_reliable_prefix_exactly_once() {
+    let Pair {
+        first: a,
+        second: b,
+    } = pair(Config {
+        connection_window: Some(4),
+        ..Default::default()
+    });
+    let mut data = ready(a.open_unidirectional()).unwrap();
+    let mut rx = ready(b.accept_unidirectional()).unwrap();
+    let mut other = ready(a.open_unidirectional()).unwrap();
+    assert_eq!(
+        write_bytes(&mut data, b"abcd", Waker::noop()),
+        Poll::Ready(4)
+    );
+    data.reset_at(5, 2).unwrap();
+    assert_eq!(
+        write_bytes(&mut other, b"1234", Waker::noop()),
+        Poll::Ready(2)
+    );
+    let count = Arc::new(Count::default());
+    let w = Waker::from(count.clone());
+    assert!(write_bytes(&mut other, b"34", &w).is_pending());
+    rx.stop_sending(6).unwrap();
+    rx.stop_sending(7).unwrap();
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    assert_eq!(write_bytes(&mut other, b"345", &w), Poll::Ready(2));
+    assert!(write_bytes(&mut other, b"5", &w).is_pending());
+}

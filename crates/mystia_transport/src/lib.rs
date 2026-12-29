@@ -98,6 +98,8 @@ pub trait ReceiveStream:
     /// Source diagnostics including reset codes.
     type ReadError: Error + 'static;
     /// Abandon reads and request that the peer stop writing.
+    /// Return Ok(()) also when this receive direction is already known
+    /// to be terminal. Return Err only if termination cannot be established.
     fn stop_sending(&mut self, code: u32) -> Result<(), Self::ReadError>;
     /// Classify the original error without consulting mutable stream state.
     fn peer_reset_code(error: &Self::ReadError) -> Observation<&Self::ReadError>;
@@ -120,6 +122,9 @@ pub trait SendStream:
     /// Submit FIN without waiting for acknowledgement.
     fn finish(&mut self) -> Result<(), Self::WriteError>;
     /// Reset even after an unacknowledged FIN.
+    /// Return Ok(()) also for an already confirmed terminal send direction.
+    /// A peer stop alone does not prove termination. Return Err only if
+    /// termination cannot be established, preserving the original failure.
     fn reset(&mut self, code: u32) -> Result<(), Self::WriteError>;
     /// Retrieve the original stop signal from a write error.
     fn peer_stop_code(error: &Self::WriteError) -> Observation<&Self::WriteError>;

@@ -1,0 +1,679 @@
+use super::*;
+use alloc::sync::Arc;
+use driver::due;
+use mystia_wire::vi64::decode_prefix;
+use nitori_call::Receiver;
+use nitori_io::{ReceiveItem, SendItem, Value};
+mod packet;
+mod track;
+pub(super) use packet::Packets;
+pub(crate) use track::{Facts, Object, StagedHistory, StreamStart};
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Limits {
+    pub object: u64,
+    pub subgroup: u64,
+}
+fn smaller(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { a.max(b) } else { a.min(b) }
+}
+const PUBLISHER_PRIORITY: u64 = 14;
+const OBJECT_TIMEOUT: u64 = 2;
+const SUBGROUP_TIMEOUT: u64 = 6;
+fn value(p: &PropertyIndex, key: u64) -> Option<u64> {
+    match p.get(key).next() {
+        Some(KeyValue::Integer(_, v)) => Some(*v),
+        _ => None,
+    }
+}
+pub(super) fn priority(p: &PropertyIndex) -> u8 {
+    value(p, PUBLISHER_PRIORITY).unwrap_or(128) as u8
+}
+impl Limits {
+    pub fn properties(&mut self, p: &PropertyIndex) {
+        self.object = value(p, OBJECT_TIMEOUT).unwrap_or(self.object);
+        self.subgroup = value(p, SUBGROUP_TIMEOUT).unwrap_or(self.subgroup)
+    }
+    pub fn update(&mut self, p: &[Parameter], paused: &mut bool) {
+        for v in p {
+            match v {
+                Parameter::ObjectDeliveryTimeout(n) => self.object = *n,
+                Parameter::SubgroupDeliveryTimeout(n) => self.subgroup = *n,
+                Parameter::Paused(n) => *paused = *n != 0,
+                _ => (),
+            }
+        }
+    }
+    pub fn combine(self, b: Self) -> Self {
+        Self {
+            object: smaller(self.object, b.object),
+            subgroup: smaller(self.subgroup, b.subgroup),
+        }
+    }
+    pub fn longest(self) -> u64 {
+        self.object.max(self.subgroup)
+    }
+}
+pub(super) struct Terminal<Z: Synchronization>(pub Shared<Z, Option<SessionError>>);
+impl<Z: Synchronization> Clone for Terminal<Z> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+// The transport can retain its poll waker until the next poll. Only the
+// session slot owns the application registration, so dropping a future
+// immediately releases it even when no further IO occurs.
+pub(super) struct Registration {
+    target: Waker,
+    notified: core::sync::atomic::AtomicBool,
+}
+struct Relay(alloc::sync::Weak<Registration>);
+impl alloc::task::Wake for Relay {
+    fn wake(self: Arc<Self>) {
+        if let Some(v) = self.0.upgrade() {
+            v.notify()
+        }
+    }
+}
+impl Registration {
+    pub fn pair(cx: &Context<'_>) -> (Arc<Self>, Waker) {
+        let v = Arc::new(Self {
+            target: cx.waker().clone(),
+            notified: false.into(),
+        });
+        let w = Waker::from(Arc::new(Relay(Arc::downgrade(&v))));
+        (v, w)
+    }
+    pub fn notify(&self) {
+        if !self
+            .notified
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            self.target.wake_by_ref()
+        }
+    }
+}
+pub(super) struct Slot<S, Z: Synchronization> {
+    pub io: Option<S>,
+    pub terminal: Terminal<Z>,
+    pub waiter: Option<Arc<Registration>>,
+    pub priority: u8,
+}
+impl<S, Z: Synchronization> Slot<S, Z> {
+    pub fn new(io: S, priority: u8) -> Self {
+        Self {
+            io: Some(io),
+            terminal: Terminal(Z::share(None)),
+            waiter: None,
+            priority,
+        }
+    }
+    fn end<T: Transport>(self, code: StreamCode, e: &mut Effects<T, Z>) -> Option<S> {
+        self.terminal
+            .0
+            .with(|v| *v = Some(SessionError::Stream { code }));
+        e.notify_io.extend(self.waiter);
+        self.io
+    }
+}
+pub(super) struct Reader<R, I, Z: Synchronization> {
+    pub slot: Slot<R, Z>,
+    pub header: SubgroupHeader,
+    pub subgroup: Option<u64>,
+    pub active: Option<mystia_wire::params::Location>,
+    pub claimed: bool,
+    pub expires: Option<I>,
+    pub unknown: bool,
+}
+#[derive(Clone, Copy)]
+pub(super) enum Position {
+    Idle,
+    Start(Object),
+    Prefix(Object),
+    Excluded,
+}
+pub(super) struct Writer<W: SendStream, I, Z: Synchronization> {
+    pub slot: Slot<W, Z>,
+    pub owner: RequestId,
+    pub position: Position,
+    pub expires: Option<I>,
+    pub group: u64,
+    pub subgroup: Option<u64>,
+    pub stage: WriteStage<W, Z>,
+}
+pub(super) enum WriteStage<W: SendStream, Z: Synchronization> {
+    Open,
+    Finished,
+    Polling,
+    Waiting(Task<Ack<W, Z>>),
+}
+pub(super) struct Plane<T: Transport, I, Z: Synchronization> {
+    next: u64,
+    pub readers: BTreeMap<SlotId, Reader<T::Receive, I, Z>>,
+    pub writers: BTreeMap<SlotId, Writer<T::Send, I, Z>>,
+    rejected: VecDeque<(TrackAlias, Option<I>)>,
+    packets: Packets<I, Z>,
+}
+impl<T: Transport, I, Z: Synchronization> Default for Plane<T, I, Z> {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            readers: BTreeMap::new(),
+            writers: BTreeMap::new(),
+            rejected: VecDeque::new(),
+            packets: Packets::default(),
+        }
+    }
+}
+impl<T: Transport, I, Z: Synchronization> Plane<T, I, Z> {
+    pub fn allocate(&mut self) -> Result<SlotId> {
+        let id = self.next;
+        self.next = id.checked_add(1).ok_or(SessionError::Exhausted)?;
+        Ok(SlotId(id))
+    }
+    pub fn has_reader(&self) -> bool {
+        self.readers.values().any(|r| !r.claimed && !r.unknown)
+    }
+    pub fn has_packet(&self) -> bool {
+        self.packets.ready()
+    }
+    pub fn stop(&mut self, id: SlotId, c: StreamCode, e: &mut Effects<T, Z>) {
+        if let Some(r) = self.readers.remove(&id)
+            && let Some(rx) = r.slot.end(c, e)
+        {
+            e.stop.push((rx, signal(c)))
+        }
+    }
+    pub fn reset(&mut self, id: SlotId, c: StreamCode, e: &mut Effects<T, Z>) {
+        if let Some(w) = self.writers.remove(&id) {
+            if let Some(tx) = w.slot.end(c, e) {
+                e.reset.push((tx, signal(c)))
+            }
+            if let WriteStage::Waiting(task) = w.stage {
+                e.acks.push(task)
+            }
+        }
+    }
+    pub fn shutdown(&mut self, e: &mut Effects<T, Z>) {
+        while let Some(&id) = self.readers.keys().next() {
+            self.stop(id, StreamCode::SESSION_CLOSED, e)
+        }
+        while let Some(&id) = self.writers.keys().next() {
+            self.reset(id, StreamCode::SESSION_CLOSED, e)
+        }
+        self.packets.shutdown(e)
+    }
+}
+impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
+    pub(crate) fn refilter(&mut self, owner: RequestId, e: &mut Effects<T, Z>) {
+        let Some(r) = self.records.get(&owner) else {
+            return;
+        };
+        let mut reset = vec![];
+        for (&key, w) in &mut self.plane.writers {
+            if w.owner != owner {
+                continue;
+            }
+            match w.position {
+                Position::Start(o) if !r.allows(w.group, o.location.object) => {
+                    w.position = Position::Excluded;
+                    w.expires = None;
+                    e.notify_io.extend(w.slot.waiter.take())
+                }
+                Position::Prefix(o) if !r.allows(w.group, o.location.object) => reset.push(key),
+                _ => (),
+            }
+        }
+        for key in reset {
+            self.plane.reset(key, StreamCode::CANCELLED, e)
+        }
+    }
+    fn delivered(&mut self, id: SlotId, outcome: Delivery, e: &mut Effects<T, Z>) {
+        if let Some(w) = self.plane.writers.get(&id) {
+            if self.deliveries.len() >= self.cfg.streams {
+                e.deliveries.extend(self.deliveries.pop_front());
+            }
+            self.deliveries.push_back(DeliveryReport {
+                request_id: w.owner,
+                group: w.group,
+                subgroup: w.subgroup,
+                outcome,
+            });
+        }
+    }
+    pub fn stop_data(&mut self, id: RequestId, c: StreamCode, e: &mut Effects<T, Z>) {
+        let alias = self
+            .records
+            .get(&id)
+            .filter(|r| !r.publisher)
+            .and_then(|r| r.alias);
+        self.detach(id, alias, c, e)
+    }
+    pub fn detach(
+        &mut self,
+        id: RequestId,
+        alias: Option<TrackAlias>,
+        c: StreamCode,
+        e: &mut Effects<T, Z>,
+    ) {
+        let p = &mut self.plane;
+        let done = self
+            .records
+            .get(&id)
+            .is_some_and(|r| r.phase == Phase::Finishing);
+        let ids: Vec<_> = p
+            .writers
+            .iter()
+            .filter_map(|(&i, w)| {
+                (w.owner == id && (!done || matches!(w.stage, WriteStage::Open))).then_some(i)
+            })
+            .collect();
+        for i in ids {
+            p.reset(i, c, e)
+        }
+        p.packets.cancel(id, &mut self.wait, e);
+        self.wait.signal(Interest::Revoke(id), e);
+        if let Some(a) = alias
+            && !self
+                .records
+                .iter()
+                .any(|(&k, r)| k != id && r.receiving() && r.alias == Some(a))
+        {
+            let ids: Vec<_> = p
+                .readers
+                .iter()
+                .filter_map(|(&i, r)| (r.header.track_alias == a.0).then_some(i))
+                .collect();
+            for i in ids {
+                p.stop(i, c, e)
+            }
+            p.packets.forget(a, e);
+            if self.records.contains_key(&id) && !p.rejected.iter().any(|v| v.0 == a) {
+                if p.rejected.len() >= self.cfg.requests {
+                    p.rejected.pop_front();
+                }
+                p.rejected.push_back((a, None));
+            }
+        }
+    }
+    fn promote_readers(&mut self, e: &mut Effects<T, Z>) {
+        for reader in self.plane.readers.values_mut().filter(|r| r.unknown) {
+            if let Some(r) = self
+                .records
+                .values()
+                .find(|r| r.receiving() && r.alias == Some(TrackAlias(reader.header.track_alias)))
+            {
+                reader.slot.priority = reader.header.priority.unwrap_or(r.priority);
+                reader.expires = None;
+                reader.unknown = false;
+                self.wait.signal(Interest::Subgroup, e)
+            }
+        }
+    }
+    fn receive(
+        &mut self,
+        header: SubgroupHeader,
+        rx: T::Receive,
+        expires: Option<C::Instant>,
+        e: &mut Effects<T, Z>,
+    ) {
+        // Resolve staged priorities before comparing eviction candidates.
+        self.promote_readers(e);
+        let alias = TrackAlias(header.track_alias);
+        let known = self
+            .records
+            .values()
+            .find(|r| r.receiving() && r.alias == Some(alias));
+        let priority = header
+            .priority
+            .unwrap_or_else(|| known.map_or(128, |r| r.priority));
+        let p = &mut self.plane;
+        if known.is_none() && (p.rejected.iter().any(|v| v.0 == alias) || self.cfg.unknown == 0) {
+            e.stop.push((rx, signal(StreamCode::CANCELLED)));
+            return;
+        }
+        let over_unknown =
+            known.is_none() && p.readers.values().filter(|r| r.unknown).count() >= self.cfg.unknown;
+        if over_unknown || p.readers.len() >= self.cfg.streams {
+            let lowest = p
+                .readers
+                .iter()
+                .filter(|(_, r)| !over_unknown || r.unknown)
+                .max_by_key(|(_, r)| r.slot.priority);
+            if let Some((&id, r)) = lowest
+                && r.slot.priority >= priority
+            {
+                p.stop(id, StreamCode::EXCESSIVE_LOAD, e)
+            } else {
+                e.stop.push((rx, signal(StreamCode::EXCESSIVE_LOAD)));
+                return;
+            }
+        }
+        let Ok(id) = p.allocate() else {
+            e.stop.push((rx, signal(StreamCode::EXCESSIVE_LOAD)));
+            return;
+        };
+        p.readers.insert(
+            id,
+            Reader {
+                subgroup: None,
+                header,
+                slot: Slot::new(rx, priority),
+                active: None,
+                claimed: false,
+                unknown: known.is_none(),
+                expires: if known.is_some() { None } else { expires },
+            },
+        );
+        if known.is_some() {
+            self.wait.signal(Interest::Subgroup, e)
+        }
+    }
+    pub fn malformed(&mut self, alias: TrackAlias, e: &mut Effects<T, Z>) {
+        let Some(track) = self
+            .records
+            .values()
+            .find(|r| r.receiving() && r.alias == Some(alias))
+            .and_then(|r| r.track.clone())
+        else {
+            return;
+        };
+        self.malformed_track(&Some(track), e)
+    }
+    pub fn malformed_track(&mut self, track: &Option<Track>, e: &mut Effects<T, Z>) {
+        // Section 12.1 applies to the track, even if the publisher assigned
+        // different physical aliases to concurrent subscriptions.
+        let ids: Vec<_> = self
+            .records
+            .iter()
+            .filter_map(|(&id, r)| {
+                (!r.publisher && r.track.is_some() && &r.track == track).then_some(id)
+            })
+            .collect();
+        for id in ids {
+            if self.records[&id].retained() {
+                self.remove(id, Some(StreamCode::MALFORMED_TRACK), e)
+            } else {
+                self.records.get_mut(&id).unwrap().phase =
+                    Phase::Cancel(StreamCode::MALFORMED_TRACK);
+                self.stop_data(id, StreamCode::MALFORMED_TRACK, e);
+            }
+        }
+        self.kick(e)
+    }
+}
+type Accept<T: Transport> = impl Future<Output = core::result::Result<T::Receive, T::Error>>;
+#[define_opaque(Accept)]
+fn accept<T: Transport>(io: T) -> Accept<T> {
+    async move { io.accept_unidirectional().await }
+}
+enum Kind {
+    Unknown,
+    Known(StreamType),
+}
+struct Pending<R, I> {
+    rx: R,
+    kind: Kind,
+    input: Input,
+    at: Option<I>,
+}
+pub(super) type Ack<W: SendStream, Z: Synchronization> =
+    impl Future<Output = core::result::Result<mystia_transport::CommittedEnd, W::WriteError>>;
+#[define_opaque(Ack)]
+fn ack<W: SendStream, Z: Synchronization>(mut tx: W, terminal: Terminal<Z>) -> Ack<W, Z> {
+    async move {
+        let reset = {
+            let mut f = pin!(tx.all_data_committed());
+            poll_fn(|cx| {
+                if let Some(SessionError::Stream { code }) = terminal.0.with(|t| t.clone()) {
+                    return Poll::Ready(Err(code));
+                }
+                f.as_mut().poll(cx).map(Ok)
+            })
+            .await
+        };
+        match reset {
+            Ok(v) => v,
+            Err(code) => {
+                tx.reset(signal(code))?;
+                Ok(mystia_transport::CommittedEnd::Reset {
+                    code: signal(code),
+                    app_offset: 0,
+                })
+            }
+        }
+    }
+}
+pub(super) struct Data<T: Transport, C: Clock> {
+    accept: Task<Accept<T>>,
+    pending: Vec<Pending<T::Receive, C::Instant>>,
+
+    rx: T::Datagrams,
+    tx: T::Datagrams,
+}
+impl<T: Transport, C: Clock> Data<T, C> {
+    pub fn new<Z: Synchronization>(h: &SessionHandle<T, C, Z>) -> Self {
+        Self {
+            accept: Box::pin(accept(h.io.clone())),
+            pending: vec![],
+
+            rx: h.io.datagrams(),
+            tx: h.io.datagrams(),
+        }
+    }
+    pub fn poll<Z: Synchronization>(
+        &mut self,
+        h: &SessionHandle<T, C, Z>,
+        cx: &mut Context<'_>,
+        ctrl: &mut Control<T, C>,
+        next: &mut Option<C::Instant>,
+    ) -> core::result::Result<(), Code> {
+        let (limit, timeout, alias) = h
+            .shared
+            .with(|s| (s.cfg.streams, s.cfg.message_timeout, s.cfg.alias_timeout));
+        let now = h.clock.now();
+        for _ in 0..16 {
+            let Poll::Ready(rx) = self.accept.as_mut().poll(cx) else {
+                break;
+            };
+            self.accept = Box::pin(accept(h.io.clone()));
+            if self.pending.len() >= limit {
+                let mut old = self.pending.remove(0);
+                h.stop_result(old.rx.stop_sending(signal(StreamCode::EXCESSIVE_LOAD)));
+            }
+            self.pending.push(Pending {
+                rx: rx.map_err(|source| {
+                    h.report(TransportError::Accept(source));
+                    Code::INTERNAL_ERROR
+                })?,
+                kind: Kind::Unknown,
+                input: Input::default(),
+                at: h.after(timeout),
+            });
+            cx.waker().wake_by_ref();
+            if self.pending.len() >= limit {
+                break;
+            }
+        }
+        let mut i = 0;
+        while i < self.pending.len() {
+            let p = &mut self.pending[i];
+            if matches!(p.kind, Kind::Unknown) {
+                match p.input.poll(
+                    &mut p.rx,
+                    cx,
+                    |err| h.driver_read(err),
+                    |mut b| StreamType::try_from(decode_prefix(&mut b)?),
+                ) {
+                    Poll::Pending => {}
+                    Poll::Ready(Ok(Some(kind))) => p.kind = Kind::Known(kind),
+                    Poll::Ready(Err(SessionError::Wire { source })) => {
+                        return Err(violation(source));
+                    }
+                    _ => {
+                        self.pending.remove(i);
+                        continue;
+                    }
+                }
+            }
+            match p.kind {
+                Kind::Known(StreamType::Setup) => {
+                    ctrl.attach(|| self.pending.remove(i).rx)?;
+                    h.change(|s, e| s.kick(e));
+                    cx.waker().wake_by_ref();
+                    continue;
+                }
+                Kind::Known(StreamType::Fetch) => {
+                    h.stop_result(
+                        self.pending
+                            .remove(i)
+                            .rx
+                            .stop_sending(signal(StreamCode::CANCELLED)),
+                    );
+                    continue;
+                }
+                Kind::Known(StreamType::Padding) => {
+                    let mut buf = [0; 2048];
+                    match Pin::new(&mut p.rx).poll_read(cx, &mut &mut buf[..]) {
+                        Poll::Pending => (),
+                        Poll::Ready(Ok(Some(_))) => cx.waker().wake_by_ref(),
+                        _ => {
+                            self.pending.remove(i);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                Kind::Known(StreamType::Subgroup(flags)) => {
+                    match p.input.poll(
+                        &mut p.rx,
+                        cx,
+                        |err| h.driver_read(err),
+                        |mut b| SubgroupHeader::decode(flags, &mut b),
+                    ) {
+                        Poll::Ready(Ok(Some(header))) => {
+                            let rx = self.pending.remove(i).rx;
+                            let expires = h.after(alias);
+                            h.change(|s, e| s.receive(header, rx, expires, e));
+                            continue;
+                        }
+                        Poll::Ready(Err(SessionError::Wire { source })) => {
+                            return Err(violation(source));
+                        }
+                        Poll::Ready(_) => {
+                            self.pending.remove(i);
+                            continue;
+                        }
+                        Poll::Pending => (),
+                    }
+                }
+                Kind::Unknown => (),
+            }
+            if due(p.at, now, next) {
+                h.stop_result(
+                    self.pending
+                        .remove(i)
+                        .rx
+                        .stop_sending(signal(StreamCode::CANCELLED)),
+                );
+            } else {
+                i += 1
+            }
+        }
+        // Lend each ACK operation for one poll. Even after FIN the slot
+        // remains revocable. Release or reset it outside the session lock.
+        // At or after the deadline, timeout wins even if the ACK is now
+        // readable. The transport supplies no earlier observation timestamp.
+        let ids = h.shared.with(|s| {
+            s.plane
+                .writers
+                .iter()
+                .filter_map(|(&id, w)| (!matches!(w.stage, WriteStage::Open)).then_some(id))
+                .collect::<Vec<_>>()
+        });
+        for id in ids {
+            let now = h.clock.now();
+            let Some(mut task) = h.change(|s, e| {
+                let w = s.plane.writers.get_mut(&id)?;
+                if due(w.expires, now, next) {
+                    s.delivered(id, Delivery::TimedOut, e);
+                    s.plane.reset(id, StreamCode::DELIVERY_TIMEOUT, e);
+                    return None;
+                }
+                match core::mem::replace(&mut w.stage, WriteStage::Polling) {
+                    WriteStage::Finished => w
+                        .slot
+                        .io
+                        .take()
+                        .map(|tx| Box::pin(ack(tx, w.slot.terminal.clone()))),
+                    WriteStage::Waiting(task) => Some(task),
+                    _ => None,
+                }
+            }) else {
+                continue;
+            };
+            let mut poison = Poison::new(h);
+            match task.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    let outcome = match result {
+                        Ok(end) => Delivery::Committed(end),
+                        Err(source) => Delivery::Failed(h.bind(TransportError::Ack(source))),
+                    };
+                    let mut outcome = Some(outcome);
+                    drop(h.change(|s, e| {
+                        if s.plane.writers.contains_key(&id) {
+                            s.delivered(id, outcome.take().unwrap(), e);
+                        }
+                        s.plane.writers.remove(&id)
+                    }));
+                }
+                Poll::Pending => h.change(|s, e| {
+                    if let Some(w) = s.plane.writers.get_mut(&id) {
+                        w.stage = WriteStage::Waiting(task)
+                    } else {
+                        e.acks.push(task)
+                    }
+                }),
+            }
+            poison.disarm();
+        }
+        let tombstone = h.after(alias);
+        h.change(|s, e| {
+            s.promote_readers(e);
+            let p = &mut s.plane;
+            let known = |a| {
+                s.records
+                    .values()
+                    .any(|r| r.receiving() && r.alias == Some(a))
+            };
+            p.rejected.retain_mut(|(a, at)| {
+                if at.is_none() {
+                    *at = tombstone
+                }
+                !known(*a) && !due(*at, now, next)
+            });
+            let mut remove = vec![];
+            for (&id, r) in &mut p.readers {
+                if due(r.expires, now, next) {
+                    remove.push(id)
+                }
+            }
+            for id in remove.drain(..) {
+                p.stop(id, StreamCode::CANCELLED, e)
+            }
+            for (&id, w) in &mut p.writers {
+                if due(w.expires, now, next) {
+                    remove.push(id)
+                }
+            }
+            for id in remove {
+                p.reset(id, StreamCode::DELIVERY_TIMEOUT, e)
+            }
+        });
+        self.packets(h, cx, next)
+    }
+}
+
+#[cfg(test)]
+mod acknowledgement;

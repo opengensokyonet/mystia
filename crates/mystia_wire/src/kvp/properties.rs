@@ -115,6 +115,13 @@ impl<B: Binary> PropertyIndex<B> {
             index,
         })
     }
+    /// Mandatory track property identifiers across both lists, excluding GREASE.
+    pub fn mandatory_keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.index
+            .keys()
+            .copied()
+            .filter(|key| mandatory_track(*key))
+    }
     /// All instances, mutable list first, then immutable list.
     pub fn get(&self, key: u64) -> impl Iterator<Item = &KeyValue<B>> {
         self.index
@@ -139,6 +146,20 @@ impl<B: Binary> PropertyIndex<B> {
             }
         }
         Ok(&self.outer)
+    }
+    /// Estimated heap charge for the decoded vectors and cross-list index.
+    /// Payload bytes are shared with the input and charged by its owner.
+    /// Allow 96 bytes per distinct key for the map node and spare capacity.
+    pub fn index_bytes(&self) -> Option<usize> {
+        let entries = self.outer.capacity().checked_add(self.inner.capacity())?;
+        let base = entries.checked_mul(core::mem::size_of::<KeyValue<B>>())?;
+        self.index.values().try_fold(base, |sum, positions| {
+            sum.checked_add(96)?.checked_add(
+                positions
+                    .capacity()
+                    .checked_mul(core::mem::size_of::<Position>())?,
+            )
+        })
     }
     /// Original list including the opaque immutable block.
     pub fn entries(&self) -> &[KeyValue<B>] {

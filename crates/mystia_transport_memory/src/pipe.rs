@@ -56,6 +56,9 @@ impl Half {
         let (id, side) = (self.id, self.side);
         change(&self.shared, |s, done| {
             let pipe = s.pipe(id, side)?;
+            if pipe.stop.is_some() || pipe.end.is_some() && pipe.buffer.is_empty() {
+                return Ok(());
+            }
             let discarded = pipe.buffer.len();
             pipe.stop(code);
             s.release(side, discarded, done);
@@ -68,10 +71,13 @@ impl Half {
     fn reset(&self, code: PeerCode, offset: u64, local: u32) -> Result<()> {
         let (id, side) = (self.id, self.side);
         change(&self.shared, |s, done| {
+            if core::mem::take(&mut s.sides[side].fail_reset) {
+                return Err(MemoryError::ResetRefused);
+            }
             let auto = !s.config.manual_ack;
             let p = s.pipe(id, side)?;
             if p.acked || p.reset.is_some() {
-                return Err(MemoryError::Finished);
+                return Ok(());
             }
             if offset > p.written {
                 return Err(MemoryError::InvalidOffset);
@@ -332,6 +338,9 @@ impl SendStream for MemorySend {
         let (id, side) = (self.0.id, self.0.side);
         change(&self.0.shared, |s, done| {
             let auto = !s.config.manual_ack;
+            if core::mem::take(&mut s.sides[side].fail_finish) {
+                return Err(MemoryError::FinishRefused);
+            }
             let p = s.pipe(id, side)?;
             p.writable()?;
             p.end = Some(CommittedEnd::Fin);
@@ -360,6 +369,9 @@ impl SendStream for MemorySend {
             let mut wait = Wait::new(&self.0.shared, Event::Ack(id, side));
             poll_fn(|cx| {
                 wait.poll(cx, |s, _| {
+                    if core::mem::take(&mut s.sides[side].fail_ack) {
+                        return Poll::Ready(Err(MemoryError::AckFailed));
+                    }
                     let p = s.pipe(id, side)?;
                     if let Some(end) = p.end
                         && p.acked
