@@ -682,3 +682,92 @@ fn first_request_write_routes_only_transport_stops_to_driver() {
         assert_eq!(r.end.h.end(), None);
     }
 }
+
+#[test]
+fn empty_filters_require_negotiation_in_every_scope() {
+    for options in [vec![], vec![integer(6, 0)]] {
+        let mut r = raw(Default::default(), options);
+        let empty = P::SubgroupFilter(Bytes::new());
+        let nested = P::FillParameters(vec![empty.clone()]);
+        for p in [empty.clone(), nested.clone()] {
+            assert!(matches!(
+                ready(r.end.h.subscribe(track(), vec![p])),
+                Err(SessionError::FilterLimit { limit: 0 })
+            ));
+        }
+        assert_eq!(r.end.io.outstanding(StreamDirection::Bidirectional), 0);
+        let (_s, sub) = subscription(&mut r);
+        for p in [empty, nested] {
+            assert_eq!(
+                sub.update(vec![p]),
+                Err(SessionError::FilterLimit { limit: 0 })
+            );
+        }
+        assert_eq!(sub.update(vec![]), Ok(RequestId::from(3)));
+    }
+}
+
+#[test]
+fn negotiated_clear_releases_range_budget() {
+    let mut r = raw(Default::default(), vec![integer(6, 1)]);
+    let (_s, sub) = subscription(&mut r);
+    assert_eq!(
+        sub.update(vec![P::ObjectIdFilter(b(&[0, 1, 2]))]),
+        Ok(RequestId::from(3))
+    );
+    let other = P::SubgroupFilter(b(&[0, 1, 2]));
+    assert_eq!(
+        sub.update(vec![other.clone()]),
+        Err(SessionError::FilterLimit { limit: 1 })
+    );
+    assert_eq!(
+        sub.update(vec![P::ObjectIdFilter(Bytes::new())]),
+        Ok(RequestId::from(5))
+    );
+    assert_eq!(sub.update(vec![other]), Ok(RequestId::from(7)));
+}
+
+#[test]
+fn unnegotiated_empty_filters_are_rejected_before_authorization() {
+    for p in [
+        P::ObjectIdFilter(Bytes::new()),
+        P::FillParameters(vec![P::ObjectIdFilter(Bytes::new())]),
+    ] {
+        let mut r = raw(Default::default(), vec![]);
+        let mut stream = r.request(M::Subscribe {
+            request_id: 0,
+            namespace: track().namespace,
+            name: track().name,
+            parameters: vec![p.clone()],
+        });
+        assert!(matches!(
+            responses(&mut stream.receive).as_slice(),
+            [M::RequestError {
+                code: RequestCode::INVALID_FILTER,
+                ..
+            }]
+        ));
+        assert!(once(r.end.h.accept_request()).is_pending());
+        let mut r = raw(Default::default(), vec![]);
+        let (mut s, mut tx) = r.established();
+        write(&mut s.send, &encode(update(2, vec![p])));
+        s.send.finish().unwrap();
+        r.end.pump();
+        assert!(matches!(
+            responses(&mut s.receive).as_slice(),
+            [
+                M::SubscribeOk { .. },
+                M::RequestError {
+                    code: RequestCode::INVALID_FILTER,
+                    ..
+                },
+                M::PublishDone {
+                    status: PublishDoneCode::UPDATE_FAILED,
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(ready(tx.next()), Ok(None));
+        assert_eq!(r.end.h.end(), None);
+    }
+}

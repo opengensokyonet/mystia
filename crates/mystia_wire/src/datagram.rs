@@ -41,12 +41,19 @@ impl<B: Binary> Datagram<B> {
     /// Decode a complete datagram. Session violations fail decoding.
     /// Track violations retain the alias and object location in the result.
     pub fn decode(b: B) -> Result<Self> {
+        Ok(Self::decode_with_property_size(b)?.value)
+    }
+    /// Decode and retain the actual property length, including non-minimal encodings.
+    pub fn decode_with_property_size(b: B) -> Result<WithPropertySize<Self>> {
         Self::parse(b).map_err(WireError::object)
     }
-    fn parse(mut b: B) -> Result<Self> {
+    fn parse(mut b: B) -> Result<WithPropertySize<Self>> {
         let f = number(&mut b)?;
         if f == 0x132b3e29 {
-            return Ok(Self::Padding);
+            return Ok(WithPropertySize {
+                value: Self::Padding,
+                property_size: 0,
+            });
         }
         if f & !0x2f != 0 || f & 34 == 34 {
             return Err(WireError::InvalidStreamHeader);
@@ -59,10 +66,11 @@ impl<B: Binary> Datagram<B> {
         } else {
             None
         };
+        let mut property_size = 0;
         let entries = if f & 1 != 0 {
             // The complete datagram is the outer bound.
-            let length = number(&mut b)?;
-            let raw = take(&mut b, length)?;
+            property_size = number(&mut b)?;
+            let raw = take(&mut b, property_size)?;
             if !raw.has_remaining() {
                 return Err(WireError::EmptyDatagramProperties);
             }
@@ -81,18 +89,26 @@ impl<B: Binary> Datagram<B> {
                 end_of_group: f & 2 != 0,
             }
         };
-        Ok(Self::Object {
-            track_alias,
-            group_id,
-            object_id,
-            priority,
-            properties: PropertyIndex::with_diagnostics(entries, Scope::Object)?,
-            content,
+        Ok(WithPropertySize {
+            property_size,
+            value: Self::Object {
+                track_alias,
+                group_id,
+                object_id,
+                priority,
+                properties: PropertyIndex::with_diagnostics(entries, Scope::Object)?,
+                content,
+            },
         })
     }
     /// Encode using implicit zero IDs when possible. Padding has no additional bytes.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(self.encode_with_property_size()?.value)
+    }
+    /// Encode and report the property block length used in the datagram.
+    pub fn encode_with_property_size(&self) -> Result<WithPropertySize<Vec<u8>>> {
         let mut out = Vec::new();
+        let mut property_size = 0;
         let Self::Object {
             track_alias,
             group_id,
@@ -103,7 +119,10 @@ impl<B: Binary> Datagram<B> {
         } = self
         else {
             put(&mut out, 0x132b3e29);
-            return Ok(out);
+            return Ok(WithPropertySize {
+                value: out,
+                property_size,
+            });
         };
         let props = properties
             .as_ref()
@@ -129,14 +148,15 @@ impl<B: Binary> Datagram<B> {
             out.push(*p)
         }
         if !props.is_empty() {
-            let mut raw = Vec::new();
-            write_list(&mut raw, props)?;
-            append(&mut out, &raw)
+            property_size = write_properties(&mut out, props)?;
         }
         match content {
             Content::Object { payload, .. } => out.extend_from_slice(payload.as_ref()),
             Content::Status(s) => put(&mut out, *s as u64),
         }
-        Ok(out)
+        Ok(WithPropertySize {
+            value: out,
+            property_size,
+        })
     }
 }

@@ -43,6 +43,11 @@ pub struct SubgroupWriter<T: Transport, C: Clock, Z: Synchronization = SyncMode>
 impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     /// Open one subgroup for this publication. The alias must match this request.
     pub async fn open_subgroup(&self, header: SubgroupHeader) -> Result<SubgroupWriter<T, C, Z>> {
+        let explicit = match header.subgroup_id {
+            SubgroupId::Zero => Some(0),
+            SubgroupId::Explicit(n) => Some(n),
+            SubgroupId::FirstObject => None,
+        };
         let check = |s: &mut State<T, C, Z>| {
             s.open()?;
             let r = s
@@ -53,19 +58,16 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
             if !r.publishing() || r.alias != Some(TrackAlias(header.track_alias)) {
                 return Err(SessionError::NotPublishing);
             }
-            Ok((r.sender, header.priority.unwrap_or(r.priority)))
-        };
-        let explicit = match header.subgroup_id {
-            SubgroupId::Zero => Some(0),
-            SubgroupId::Explicit(n) => Some(n),
-            SubgroupId::FirstObject => None,
+            let sender = if header.first_object {
+                r.sender
+            } else {
+                explicit
+                    .and_then(|n| s.subgroup_sender(self.id, header.group_id, n))
+                    .ok_or(SessionError::FirstObject)?
+            };
+            Ok((sender, header.priority.unwrap_or(r.priority)))
         };
         let unique = |s: &State<T, C, Z>| {
-            if !header.first_object
-                && !explicit.is_some_and(|n| s.started(self.id, header.group_id, n))
-            {
-                return Err(SessionError::FirstObject);
-            }
             if explicit.is_some_and(|n| {
                 s.records[&self.id]
                     .completed
@@ -331,6 +333,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
                 .filter(|w| w.slot.io.is_some())
                 .ok_or_else(|| ended(&self.terminal))?;
             let final_object = self.cursor.previous.map(|object| data::Object {
+                gaps: data::Gaps::default(),
                 location: mystia_wire::params::Location {
                     group: self.header.group_id,
                     object,
@@ -454,10 +457,21 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
             if c.remaining != 0 {
                 return Err(SessionError::PayloadLength);
             }
-            let bytes = head.encode(io.header.properties, c.previous)?;
+            let encoded = head.encode_with_property_size(io.header.properties, c.previous)?;
+            let bytes = encoded.value;
             let mut sender = io.sender;
-            if c.previous.is_none() {
-                sender.properties(&head.properties)
+            // §5.2 binds both publisher timeouts to the subgroup, across resets.
+            if c.previous.is_none() && io.header.first_object {
+                sender.properties(&head.properties);
+                if let Some(committed) = io.h.shared.with(|s| {
+                    s.subgroup_sender(
+                        io.owner,
+                        io.header.group_id,
+                        io.subgroup.unwrap_or(head.object_id),
+                    )
+                }) {
+                    sender = committed;
+                }
             }
             let receiver =
                 io.h.shared
@@ -469,6 +483,7 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
             let first = c.previous.is_none();
             io.h.change(|s, e| {
                 s.open()?;
+                s.cfg.check_property_size(encoded.property_size)?;
                 let w = s
                     .plane
                     .writers
@@ -490,13 +505,14 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
                     return Err(SessionError::DuplicateSubgroup);
                 }
                 let object = data::Object {
+                    gaps: data::Gaps::read(&head.properties),
                     location: mystia_wire::params::Location {
                         group,
                         object: head.object_id,
                     },
                     subgroup,
                     priority: w.slot.priority,
-                    start: data::StreamStart::from_header(first, io.header.first_object),
+                    start: data::StreamStart::from_header(first, io.header.first_object, sender),
                     status: head.status,
                     group_end: false,
                     fin: false,

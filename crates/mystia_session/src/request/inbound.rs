@@ -44,7 +44,7 @@ pub(super) fn fields(m: &Message) -> (u64, &[Bytes], &[Parameter]) {
         _ => unreachable!("checked first message"),
     }
 }
-fn validate(p: &[Parameter], update: bool) -> core::result::Result<Option<RequestCode>, Code> {
+fn validate(p: &[Parameter]) -> core::result::Result<Option<RequestCode>, Code> {
     let mut reject = None;
     let mut seen = alloc::collections::BTreeSet::new();
     for v in p {
@@ -58,17 +58,15 @@ fn validate(p: &[Parameter], update: bool) -> core::result::Result<Option<Reques
                     reject = Some(RequestCode::MALFORMED_AUTH_TOKEN)
                 }
             }
-            P::SubgroupFilter(b)
-            | P::ObjectIdFilter(b)
-            | P::PriorityFilter(b)
-            | P::ObjectPropertyFilter(b)
-            | P::TrackPropertyFilter(b)
-                if !update || !b.is_empty() =>
-            {
-                reject = Some(RequestCode::INVALID_FILTER)
-            }
+            // Our SETUP advertises zero ranges. Even clearing a filter
+            // requires a nonzero allowance (section 3.3.2).
+            P::SubgroupFilter(_)
+            | P::ObjectIdFilter(_)
+            | P::PriorityFilter(_)
+            | P::ObjectPropertyFilter(_)
+            | P::TrackPropertyFilter(_) => reject = Some(RequestCode::INVALID_FILTER),
             P::FillParameters(children) => {
-                if let Some(code) = validate(children, false)? {
+                if let Some(code) = validate(children)? {
                     reject = Some(code)
                 } else {
                     reject.get_or_insert(RequestCode::NOT_SUPPORTED);
@@ -141,7 +139,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         }
         let (id, _, p) = fields(m);
         self.check_id(id)?;
-        let reject = validate(p, false)?;
+        let reject = validate(p)?;
         if let Message::Publish {
             alias,
             namespace,
@@ -238,6 +236,23 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         if self.records[&id].late() {
             return Err(Code::UNEXPECTED_MESSAGE);
         }
+        // Reading the frame can wake a caller that cancels the request.
+        // Preserve consumed request IDs and response confirmations without
+        // publishing another event or reactivating the request.
+        let cancelled = matches!(self.records[&id].phase, Phase::Cancel(_));
+        if cancelled
+            && !matches!(
+                m,
+                Message::SubscribeOk { .. }
+                    | Message::RequestOk { .. }
+                    | Message::RequestError { .. }
+            )
+        {
+            if let Message::RequestUpdate { request_id, .. } = m {
+                self.check_id(request_id)?;
+            }
+            return Ok(());
+        }
         if let Message::RequestUpdate { request_id, .. } = &m {
             let r = &self.records[&id];
             if !(r.live() || r.draining() && !r.late())
@@ -289,6 +304,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 alias, properties, ..
             } if initial && !r.namespace() && !r.publisher => {
                 self.peer.tokens.response(id);
+                if cancelled {
+                    return Ok(());
+                }
                 r.alias = Some(TrackAlias(*alias));
                 if let Ok(p) = properties
                     && p.mandatory_keys().next().is_none()
@@ -317,6 +335,12 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 {
                     return Err(Code::INVALID_PARAMETER);
                 }
+                if cancelled {
+                    self.peer
+                        .tokens
+                        .response(r.sent.front().map_or(id, |u| u.id));
+                    return Ok(());
+                }
                 if !initial {
                     accepted = r.settle_reply(true, &mut self.peer.tokens, &mut e.parameters);
                 } else {
@@ -341,6 +365,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                     redirect
                         .validate(r.initial.kind(), self.cfg.role == Role::Server)
                         .map_err(violation)?
+                }
+                if cancelled {
+                    return Ok(());
                 }
                 if !initial {
                     if !fin_sent
@@ -377,8 +404,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 r.last_peer = Some(RequestId(*request_id));
                 r.check_update(parameters, !r.publisher && r.track.is_some())
                     .map_err(|_| Code::INVALID_PARAMETER)?;
-                let reject = validate(parameters, true)?
-                    .or(d.request_error.map(|_| RequestCode::INVALID_FILTER));
+                let reject =
+                    validate(parameters)?.or(d.request_error.map(|_| RequestCode::INVALID_FILTER));
                 if fin_sent || r.done_committed() {
                     // This update crossed a committed DONE or FIN. Validate its
                     // direction, ID and parameters without appending a reply.

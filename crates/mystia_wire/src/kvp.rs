@@ -9,6 +9,15 @@ use snafu::Snafu;
 mod stream;
 pub use stream::{DecodedKeyValue, KvpStream, ReadEntryError, ValuePayload};
 
+/// A codec result with the size of its object property block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithPropertySize<T> {
+    /// Encoded bytes or decoded value.
+    pub value: T,
+    /// Wire bytes excluding the length prefix, zero for an absent block.
+    pub property_size: u64,
+}
+
 /// An absolute key and its value use different representations for each parity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyValue<B = Bytes> {
@@ -183,6 +192,17 @@ fn decode_list_into<B: Binary>(
     }
     Ok(())
 }
+// Object property blocks carry a length prefix on both delivery paths.
+pub(crate) fn write_properties<B: AsRef<[u8]>>(
+    out: &mut Vec<u8>,
+    items: &[KeyValue<B>],
+) -> Result<u64, WireError> {
+    let mut block = Vec::new();
+    write_list(&mut block, items)?;
+    append(out, &block);
+    Ok(block.len() as u64)
+}
+
 pub(crate) fn write_list<B: AsRef<[u8]>>(
     out: &mut Vec<u8>,
     items: &[KeyValue<B>],

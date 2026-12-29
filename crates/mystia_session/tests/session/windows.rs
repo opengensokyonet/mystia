@@ -586,3 +586,113 @@ fn shutdown_during_receive_prevents_queued_datagram_submission() {
     assert_eq!(h.end(), Some(SessionCode::NO_ERROR));
     assert_eq!(ready(f), Err(SessionError::Closed));
 }
+
+#[test]
+fn continuation_inherits_both_first_object_timeouts() {
+    for object_expires in [false, true] {
+        let mut p = Pair::new(
+            mem::Config {
+                manual_ack: true,
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let (_sub, tx) = p.subscribe(vec![]);
+        let mut h = header(tx.alias().unwrap().get());
+        h.subgroup_id = SubgroupId::Explicit(9);
+        let mut original = ready(tx.open_subgroup(h)).unwrap();
+        let mut first = head(2, 1);
+        first.properties = props(Scope::Object, vec![integer(2, 5), integer(6, 10)]);
+        ready(original.object(first, b(b"x"))).unwrap();
+        drop(original);
+        p.pump();
+
+        h.first_object = false;
+        let mut resumed = ready(tx.open_subgroup(h)).unwrap();
+        let mut next = head(3, 2);
+        // Neither disabling nor shortening either clock should take effect.
+        let override_ms = if object_expires { 0 } else { 1 };
+        next.properties = props(
+            Scope::Object,
+            vec![integer(2, override_ms), integer(6, override_ms)],
+        );
+        let send = resumed.object(next, b(b"yz"));
+        let timeout = SessionError::Stream {
+            code: StreamCode::DELIVERY_TIMEOUT,
+        };
+        if object_expires {
+            p.clock.advance(6);
+            assert_eq!(ready(send), Err(timeout));
+        } else {
+            p.clock.advance(3);
+            ready(send).unwrap();
+            resumed.finish().unwrap();
+            p.pump();
+            let mut reader = ready(p.a.h.accept_subgroup()).unwrap();
+            let mut object = ready(reader.next()).unwrap().unwrap();
+            p.clock.advance(3);
+            p.pump();
+            assert_eq!(
+                ready(object.read_chunk(NonZeroUsize::MIN)),
+                Ok(Some(b(b"y")))
+            );
+            p.clock.advance(8);
+            p.pump();
+            assert_eq!(ready(object.read_chunk(NonZeroUsize::MIN)), Err(timeout));
+        }
+    }
+}
+
+#[test]
+fn subgroup_property_limit_precedes_head_commit() {
+    for limit in [1, 2] {
+        let mut p = Pair::new(
+            Default::default(),
+            Config {
+                property_size: limit,
+                ..Default::default()
+            },
+        );
+        let (_sub, tx) = p.subscribe(vec![]);
+        let mut w = open(&tx);
+        let mut first = head(0, 1);
+        first.properties = props(Scope::Object, vec![integer(2, 15)]);
+        let expected = if limit == 1 {
+            assert_eq!(
+                ready(w.begin(first)).err(),
+                Some(SessionError::PropertyLimit { limit })
+            );
+            head(0, 1)
+        } else {
+            first
+        };
+        ready(w.object(expected.clone(), b(b"x"))).unwrap();
+        w.finish().unwrap();
+        p.pump();
+        let mut reader = ready(p.a.h.accept_subgroup()).unwrap();
+        let obj = ready(reader.next()).unwrap().unwrap();
+        assert_eq!(obj.head, expected);
+        assert_eq!(ready(obj.collect(1)), Ok(b(b"x")));
+        assert!(ready(reader.next()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn datagram_property_limit_counts_nonminimal_wire_bytes() {
+    let mut p = Pair::new(
+        Default::default(),
+        Config {
+            property_size: 2,
+            ..Default::default()
+        },
+    );
+    let (_sub, _tx) = p.subscribe(vec![]);
+    // Omit object ID and priority. Key 2 has a two-byte representation.
+    for bytes in [b(&[13, 0, 17, 3, 0x80, 2, 15]), b(&[13, 0, 17, 2, 2, 15])] {
+        protocol::inject_packet(&p.b.io, bytes);
+        p.pump();
+    }
+    let d = ready(p.a.h.receive_datagram()).unwrap();
+    assert_eq!(d.encode_with_property_size().unwrap().property_size, 2);
+    assert!(once(p.a.h.receive_datagram()).is_pending());
+}

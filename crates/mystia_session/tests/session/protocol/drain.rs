@@ -344,18 +344,14 @@ fn failure() -> M {
         details: vec![],
     }
 }
-fn pipeline(r: &mut Raw, fill: bool) -> (Req, Stream) {
+fn pipeline(r: &mut Raw, count: usize) -> (Req, Stream) {
     let mut tx = ready(r.end.h.publish(track(), vec![], track_props())).unwrap();
     r.end.pump();
     let mut s = ready(r.peer.accept_bidirectional()).unwrap();
     send(&mut s, ok());
     r.end.pump();
     assert_eq!(ready(tx.next()), Ok(Some(Event::Message(ok()))));
-    tx.update(vec![]).unwrap();
-    tx.update(vec![]).unwrap();
-    if fill {
-        tx.update(vec![P::FillParameters(vec![P::GroupOrder(1)])])
-            .unwrap();
+    for _ in 0..count {
         tx.update(vec![]).unwrap();
     }
     r.end.pump();
@@ -363,7 +359,7 @@ fn pipeline(r: &mut Raw, fill: bool) -> (Req, Stream) {
 }
 fn merged_failure(fin: bool) {
     let mut r = raw(Default::default(), vec![]);
-    let (mut tx, mut s) = pipeline(&mut r, false);
+    let (mut tx, mut s) = pipeline(&mut r, 2);
     send(&mut s, failure());
     if fin {
         s.send.finish().unwrap()
@@ -396,16 +392,22 @@ fn one_failure_followed_immediately_by_fin() {
     merged_failure(true)
 }
 #[test]
-fn merged_failure_cannot_cross_fill() {
-    let mut r = raw(Default::default(), vec![]);
-    let (mut tx, mut s) = pipeline(&mut r, true);
-    for _ in 0..3 {
-        send(&mut s, failure());
-        r.end.pump();
-        assert_eq!(ready(tx.next()), Ok(Some(Event::Message(failure()))));
-    }
-    assert!(matches!(&responses(&mut s.receive)[..],
-        [M::Publish{..}, M::RequestUpdate{..}, M::RequestUpdate{..},M::RequestUpdate{parameters,..}, M::RequestUpdate{..}, M::PublishDone{status:PublishDoneCode::UPDATE_FAILED,..}] if matches!(parameters.as_slice(),[P::FillParameters(_)])));
+fn rejected_fill_uses_no_update_credit_id_or_token_slot() {
+    let mut r = raw(Default::default(), vec![integer(4, 17), integer(8, 3)]);
+    let (mut tx, mut s) = pipeline(&mut r, 2);
+    assert_eq!(
+        tx.update(vec![register(), P::FillParameters(vec![P::GroupOrder(1)])]),
+        Err(SessionError::UnsupportedFill)
+    );
+    assert_eq!(tx.update(vec![register()]), Ok(RequestId::from(7)));
+    r.end.pump();
+    send(&mut s, failure());
+    r.end.pump();
+    assert_eq!(ready(tx.next()), Ok(Some(Event::Message(failure()))));
+    assert!(matches!(responses(&mut s.receive).as_slice(), [
+        M::Publish { .. }, M::RequestUpdate { .. }, M::RequestUpdate { .. },
+        M::RequestUpdate { request_id: 7, parameters }, M::PublishDone { status: PublishDoneCode::UPDATE_FAILED, .. }
+    ] if *parameters == [register()]));
     assert_eq!(r.end.h.end(), None);
 }
 #[test]
@@ -435,7 +437,7 @@ fn done_stays_behind_both_pending_updates() {
     assert_eq!(ready(req.next()), Ok(None));
     assert_eq!(responses(&mut s.receive), [ok(), ok(), ok()]);
 }
-fn read_byte(rx: &mut MemoryReceive) -> Poll<Option<u8>> {
+pub(super) fn read_byte(rx: &mut MemoryReceive) -> Poll<Option<u8>> {
     let mut byte = [0];
     Pin::new(rx)
         .poll_read(&mut Context::from_waker(Waker::noop()), &mut &mut byte[..])
@@ -596,7 +598,7 @@ fn request_fin_failure_requires_reset() {
 #[test]
 fn separate_failures_for_mergeable_updates_may_cross_done() {
     let mut r = raw(Default::default(), vec![]);
-    let (mut tx, mut s) = pipeline(&mut r, false);
+    let (mut tx, mut s) = pipeline(&mut r, 2);
     send(&mut s, failure());
     send(&mut s, failure());
     s.send.finish().unwrap();
@@ -678,11 +680,10 @@ fn register() -> P {
 fn reference() -> P {
     P::AuthorizationToken(b(&[2, 7]))
 }
-fn fill_registration(second: M, third: bool) {
+fn update_registration(second: M, third: bool) {
     let mut r = raw(Default::default(), vec![integer(4, 17)]);
-    let (mut tx, mut s) = pipeline(&mut r, false);
-    tx.update(vec![register(), P::FillParameters(vec![P::GroupOrder(1)])])
-        .unwrap();
+    let (mut tx, mut s) = pipeline(&mut r, 2);
+    tx.update(vec![register()]).unwrap();
     r.end.pump();
     for m in [failure(), second] {
         send(&mut s, m.clone());
@@ -720,22 +721,22 @@ fn fill_registration(second: M, third: bool) {
     assert_eq!(r.end.h.end(), None);
 }
 #[test]
-fn two_errors_do_not_confirm_a_third_fill_registration() {
-    fill_registration(failure(), true)
+fn two_errors_do_not_confirm_a_third_registration() {
+    update_registration(failure(), true)
 }
 #[test]
 fn merged_error_leaves_unconfirmed_registration_uncertain_after_fin() {
-    fill_registration(failure(), false)
+    update_registration(failure(), false)
 }
 #[test]
-fn ambiguous_ok_does_not_accept_the_following_fill() {
-    fill_registration(ok(), true)
+fn ambiguous_ok_does_not_accept_the_following_registration() {
+    update_registration(ok(), true)
 }
 
 #[test]
 fn fourth_individual_error_can_arrive_after_done_and_an_idle_turn() {
     let mut r = raw(Default::default(), vec![]);
-    let (mut tx, mut s) = pipeline(&mut r, true);
+    let (mut tx, mut s) = pipeline(&mut r, 4);
     for _ in 0..3 {
         send(&mut s, failure());
         r.end.pump();

@@ -192,6 +192,21 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
             .ok_or_else(|| ended(&self.terminal))?;
         let mut poison = Poison::new(&self.h);
         let v = op(&mut rx, &mut self.cursor, cx, &self.h);
+        if let Poll::Ready(Err(
+            error @ (SessionError::Stream { .. } | SessionError::TransportReset { .. }),
+        )) = &v
+        {
+            // A peer RESET ends the physical stream. Keep the diagnostic on
+            // the handle, releasing the borrowed endpoint and waiter outside
+            // the session. A revocation during the poll already set its cause.
+            let retired = self.h.shared.with(|s| s.plane.readers.remove(&self.key));
+            poison.disarm();
+            if retired.is_none() {
+                return Poll::Ready(Err(ended(&self.terminal)));
+            }
+            self.terminal.0.with(|t| *t = Some(error.clone()));
+            return v;
+        }
         let mut io = Some(rx);
         self.h.change(|s, e| {
             if let Some(r) = s.plane.readers.get_mut(&self.key) {
@@ -228,14 +243,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         };
         let data = core::task::ready!(self.borrow(cx, |rx, _, cx, h| {
             Pin::new(rx).poll_read_chunk(cx, n).map(|r| {
-                r.map(|seg| seg.map(|v| v.chunk)).map_err(|err| {
-                    match T::Receive::peer_reset_code(&err) {
-                        mystia_transport::Observation::Application(n) => SessionError::Stream {
-                            code: StreamCode(n),
-                        },
-                        _ => h.read_failure(err),
-                    }
-                })
+                r.map(|seg| seg.map(|v| v.chunk))
+                    .map_err(|err| h.read_failure(err))
             })
         }))?;
         let Some(data) = data else {
@@ -257,6 +266,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         status: mystia_wire::stream::ObjectStatus,
         fin: bool,
         active: bool,
+        gaps: data::Gaps,
     ) -> Result<()> {
         let a = TrackAlias(self.header.track_alias);
         self.h.change(|s, e| {
@@ -266,6 +276,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                 .find_map(|(&n, r)| (r.receiving() && r.alias == Some(a)).then_some(n))
                 .ok_or(SessionError::Closed)?;
             let object = data::Object {
+                gaps,
                 location: mystia_wire::params::Location {
                     group: self.header.group_id,
                     object: id,
@@ -275,6 +286,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                 start: data::StreamStart::from_header(
                     self.cursor.previous.is_none(),
                     self.header.first_object,
+                    Limits::default(),
                 ),
                 status,
                 group_end: fin && self.header.end_of_group,
@@ -322,7 +334,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         .await;
         match result {
             Ok(Some(head)) => {
-                self.observe(head.object_id, head.status, false, head.length != 0)?;
+                self.observe(
+                    head.object_id,
+                    head.status,
+                    false,
+                    head.length != 0,
+                    data::Gaps::read(&head.properties),
+                )?;
                 self.subgroup.get_or_insert(head.object_id);
                 self.cursor.previous = Some(head.object_id);
                 self.cursor.remaining = head.length;
@@ -331,7 +349,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
             Ok(None) if self.cursor.input.started() => Err(self.fail(Code::TRUNCATED_OBJECT)),
             Ok(None) => {
                 if let Some(id) = self.cursor.previous {
-                    self.observe(id, mystia_wire::stream::ObjectStatus::Normal, true, false)?
+                    self.observe(
+                        id,
+                        mystia_wire::stream::ObjectStatus::Normal,
+                        true,
+                        false,
+                        data::Gaps::default(),
+                    )?
                 }
                 self.eof = true;
                 drop(self.h.shared.with(|s| s.plane.readers.remove(&self.key)));

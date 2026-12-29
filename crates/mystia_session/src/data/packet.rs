@@ -92,21 +92,6 @@ impl<T: Transport, I, Z: Synchronization> Plane<T, I, Z> {
         })
     }
 }
-fn property_size(mut b: &[u8]) -> Result<u64> {
-    let flags = decode_prefix(&mut b)?;
-    if flags & 1 == 0 {
-        return Ok(0);
-    }
-    decode_prefix(&mut b)?;
-    decode_prefix(&mut b)?;
-    if flags & 4 == 0 {
-        decode_prefix(&mut b)?;
-    }
-    if flags & 8 == 0 {
-        b = b.get(1..).ok_or(SessionError::DatagramShape)?
-    }
-    Ok(decode_prefix(&mut b)?)
-}
 impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     /// Submit an object. Dropping the future withdraws a queued packet.
     /// Once a send poll begins its outcome is authoritative.
@@ -125,7 +110,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         else {
             return Err(SessionError::DatagramShape);
         };
-        let bytes = Bytes::from(d.encode()?);
+        let encoded = d.encode_with_property_size()?;
+        let bytes = Bytes::from(encoded.value);
+        let object = Object::packet(&d).unwrap();
         let timeout = self
             .h
             .shared
@@ -145,7 +132,6 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
             id: None,
             consumed: false,
         };
-        let props_size = property_size(&bytes)?;
         poll_fn(|cx| {
             let mut fresh = Some(cx.waker().clone());
             self.h.change(|s, e| {
@@ -175,12 +161,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                     if !r.allows(*group_id, *object_id) {
                         return Poll::Ready(Err(SessionError::OutsideRange));
                     }
-                    if props_size > s.cfg.property_size {
-                        return Poll::Ready(Err(SessionError::PropertyLimit {
-                            limit: s.cfg.property_size,
-                        }));
-                    }
-                    s.facts(self.id, Object::packet(&d).unwrap(), false)?;
+                    s.cfg.check_property_size(encoded.property_size)?;
+                    s.facts(self.id, object, false)?;
                     let q = &s.plane.packets.out;
                     if q.len() >= s.cfg.datagrams {
                         return Poll::Ready(Err(SessionError::DatagramLimit));
@@ -204,7 +186,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                         id,
                         owner: self.id,
                         phase: SendPhase::Queued,
-                        object: Object::packet(&d).unwrap(),
+                        object,
                         bytes: bytes.clone(),
                         expiry,
                         result: result.clone(),
@@ -236,6 +218,8 @@ impl<T: Transport, C: Clock> Data<T, C> {
         &mut self,
         h: &SessionHandle<T, C, Z>,
         cx: &mut Context<'_>,
+        alias_now: C::Instant,
+        alias_expiry: Option<C::Instant>,
         next: &mut Option<C::Instant>,
     ) -> core::result::Result<(), Code> {
         let now = h.clock.now();
@@ -255,7 +239,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
             });
             let mut incoming = core::mem::take(&mut s.plane.packets.incoming);
             while let Some(mut p) = incoming.pop_front() {
-                if due(p.expires, now, next) {
+                if due(p.expires, alias_now, next) {
                     e.packets.push(p.packet);
                     continue;
                 }
@@ -287,8 +271,8 @@ impl<T: Transport, C: Clock> Data<T, C> {
                 .ok_or(Code::INTERNAL_ERROR)?;
             cx.waker().wake_by_ref();
             let size = item.value.len();
-            let props_len = property_size(&item.value);
-            let packet = Datagram::decode(item.value).map_err(violation)?;
+            let decoded = Datagram::decode_with_property_size(item.value).map_err(violation)?;
+            let packet = decoded.value;
             if let Datagram::Object {
                 track_alias: alias,
                 ref properties,
@@ -296,7 +280,6 @@ impl<T: Transport, C: Clock> Data<T, C> {
             } = packet
             {
                 let alias = TrackAlias(alias);
-                let expires = h.after(h.shared.with(|s| s.cfg.alias_timeout));
                 let malformed = properties.is_err();
                 h.change(|s, e| {
                     if malformed {
@@ -310,8 +293,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                     if known && !s.observe_packet(&packet, e) {
                         return;
                     }
-                    let Ok(prop) = props_len else { return };
-                    if prop > s.cfg.property_size {
+                    if s.cfg.check_property_size(decoded.property_size).is_err() {
                         return;
                     }
                     let Some(charge) = properties
@@ -337,7 +319,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                     {
                         return;
                     }
-                    let expires = if known { None } else { expires };
+                    let expires = if known { None } else { alias_expiry };
                     q.push_back(In {
                         alias,
                         packet: packet.clone(),

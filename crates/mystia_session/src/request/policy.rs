@@ -345,8 +345,10 @@ impl Negotiated {
                         filters: self.filters,
                         tokens,
                     };
-                    tokens = nested.check(sub, [0; 5], stream, id)?.0;
-                    continue;
+                    // Preserve nested filter diagnostics. A valid fill still
+                    // requires a fetch stream lifecycle (section 3.4.1).
+                    nested.check(sub, [0; 5], stream, id)?;
+                    return Err(SessionError::UnsupportedFill);
                 }
                 SubgroupFilter(b)
                 | ObjectIdFilter(b)
@@ -355,6 +357,9 @@ impl Negotiated {
                 | TrackPropertyFilter(b) => b,
                 _ => continue,
             };
+            if self.filters == 0 {
+                return Err(invalid);
+            }
             const SUBGROUP_FILTER: u64 = 0x25;
             let i = (v.id() - SUBGROUP_FILTER) as usize;
             if !core::mem::replace(&mut replaced[i], true) {
@@ -362,9 +367,6 @@ impl Negotiated {
             }
             if b.is_empty() {
                 continue;
-            }
-            if self.filters == 0 {
-                return Err(invalid);
             }
             let mut fields = &b[1..];
             if matches!(v, ObjectPropertyFilter(_) | TrackPropertyFilter(_)) {

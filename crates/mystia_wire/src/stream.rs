@@ -190,7 +190,16 @@ impl<B: Binary> ObjectHead<B> {
     }
     /// Encode the header relative to the previous absolute object ID.
     pub fn encode(&self, properties: bool, previous: Option<u64>) -> Result<Vec<u8>> {
+        Ok(self.encode_with_property_size(properties, previous)?.value)
+    }
+    /// Encode and report the property block length used in the header.
+    pub fn encode_with_property_size(
+        &self,
+        properties: bool,
+        previous: Option<u64>,
+    ) -> Result<WithPropertySize<Vec<u8>>> {
         let mut out = Vec::new();
+        let mut property_size = 0;
         let delta = match previous {
             None => self.object_id,
             Some(n) => self
@@ -206,9 +215,7 @@ impl<B: Binary> ObjectHead<B> {
             return Err(WireError::InvalidObjectStatus);
         }
         if properties {
-            let mut list = Vec::new();
-            write_list(&mut list, entries)?;
-            append(&mut out, &list)
+            property_size = write_properties(&mut out, entries)?;
         } else if !entries.is_empty() {
             return Err(WireError::PropertiesDisabled);
         }
@@ -216,6 +223,9 @@ impl<B: Binary> ObjectHead<B> {
         if self.length == 0 {
             put(&mut out, self.status as u64)
         }
-        Ok(out)
+        Ok(WithPropertySize {
+            value: out,
+            property_size,
+        })
     }
 }

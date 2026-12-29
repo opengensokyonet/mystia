@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "session/gaps.rs"]
+mod gaps;
 #[path = "session/protocol.rs"]
 mod protocol;
 #[path = "session/windows.rs"]
@@ -327,7 +329,7 @@ fn update_credit_notify_and_failure() {
     let (mut sub, mut tx) = p.subscribe(vec![]);
     let mut w = open(&tx);
     assert_eq!(
-        sub.update(vec![P::SubgroupFilter(Bytes::new())]),
+        sub.update(vec![P::SubscriberPriority(7)]),
         Ok(RequestId::from(2))
     );
     assert_eq!(

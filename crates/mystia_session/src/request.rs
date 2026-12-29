@@ -252,7 +252,8 @@ fn failure(code: RequestCode) -> Message {
     }
 }
 fn reserved(ns: &[Bytes]) -> bool {
-    ns.first().is_some_and(|x| x.as_ref() == b".session")
+    ns.first()
+        .is_some_and(|x| matches!(x.as_ref(), b"." | b".session"))
 }
 impl<I, Z: Synchronization> Record<I, Z> {
     fn new(m: Message, local: bool, generation: Generation) -> Self {
@@ -622,8 +623,8 @@ fn shared_update_budget_charges_one_body_and_two_parameter_indexes() {
     }
 }
 
-#[test]
-fn ok_after_failure_confirms_only_the_next_id_and_applies_nothing() {
+#[cfg(test)]
+fn updates_with_fill() -> Record<(), SyncMode> {
     let mut r = Record::<(), SyncMode>::new(
         Message::Publish {
             request_id: 0,
@@ -650,6 +651,29 @@ fn ok_after_failure_confirms_only_the_next_id_and_applies_nothing() {
             deadline: None,
         });
     }
+    r
+}
+
+#[test]
+fn merged_failure_cannot_cross_fill() {
+    let mut r = updates_with_fill();
+    r.sent.push_back(Sent {
+        id: RequestId(8),
+        parameters: vec![],
+        deadline: None,
+    });
+    let mut tokens = Tokens::default();
+    let mut retired = vec![];
+    for next in [Some(RequestId(6)), Some(RequestId(8)), None] {
+        assert!(r.settle_reply(false, &mut tokens, &mut retired).is_none());
+        assert_eq!(r.required_reply().map(|u| u.id), next);
+        assert_eq!(r.ready_done(), next.is_none());
+    }
+}
+
+#[test]
+fn ok_after_failure_confirms_only_the_next_id_and_applies_nothing() {
+    let mut r = updates_with_fill();
     let mut tokens = Tokens::default();
     let mut retired = vec![];
     assert!(r.settle_reply(false, &mut tokens, &mut retired).is_none());

@@ -74,6 +74,8 @@ pub enum SessionError {
         /// Maximum number of ranges.
         limit: u64,
     },
+    /// The session cannot send or receive fill fetch streams.
+    UnsupportedFill,
     /// The peer settings are not available yet.
     NotReady,
     /// Session admission has stopped.

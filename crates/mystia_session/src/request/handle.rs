@@ -456,11 +456,12 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
             .with(|s| s.peer.check(inbound::fields(&m).2, [0; 5], id, id))?;
         let mut stream = Some({
             let mut opening = pin!(self.io.open_bidirectional());
-            let mut revoke = pin!(self.wait_for::<()>(Interest::Opening, |_| None));
+            let mut revoke =
+                pin!(self.wait_for(Interest::Opening, |s| s.goaway.as_ref().map(|_| ())));
             poll_fn(|cx| {
                 if let Poll::Ready(v) = revoke.as_mut().poll(cx) {
                     v?;
-                    return Poll::Ready(Err(SessionError::Closed));
+                    return Poll::Ready(Err(SessionError::PeerMigrating));
                 }
                 opening
                     .as_mut()

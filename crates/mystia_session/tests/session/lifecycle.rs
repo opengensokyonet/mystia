@@ -3,6 +3,9 @@ use mystia_transport::{DatagramErrorKind, DatagramLimits};
 use mystia_wire::params::{Location, LocationFilter};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+#[path = "lifecycle/readers.rs"]
+mod readers;
+
 #[test]
 fn simultaneous_requests_at_one_slot_per_side() {
     let mut p = Pair::new(

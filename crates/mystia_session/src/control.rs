@@ -501,7 +501,8 @@ impl<T: Transport, C: Clock> Control<T, C> {
                                     return Err(Code::ROLE_VIOLATION);
                                 }
                                 s.goaway = Some(d.message);
-                                s.wait.signal(Interest::Goaway, e)
+                                s.wait.signal(Interest::Goaway, e);
+                                s.wait.signal(Interest::Opening, e)
                             }
                             _ => return Err(Code::UNEXPECTED_MESSAGE),
                         }

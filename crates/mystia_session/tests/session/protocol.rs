@@ -649,6 +649,8 @@ fn no_control_and_premature_control_fin() {
     assert_eq!(r.end.h.end(), Some(SessionCode::CLOSED_CONTROL_STREAM));
 }
 
+#[path = "protocol/admission.rs"]
+mod admission;
 #[path = "protocol/drain.rs"]
 mod drain;
 #[path = "protocol/order.rs"]

@@ -266,15 +266,19 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                             e,
                         )
                     })?;
-                    if response || h.shared.with(|s| s.records[&id].late()) {
-                        p.response = h.shared.with(|s| {
-                            let r = &s.records[&id];
-                            if r.late() {
-                                None
-                            } else {
-                                r.required_reply().and_then(|u| u.deadline)
-                            }
-                        })
+                    // A read or its notification can cancel the request.
+                    // Its outstanding reply deadlines no longer apply.
+                    let phase = h.shared.with(|s| {
+                        let r = &s.records[&id];
+                        if r.late() {
+                            p.response = None;
+                        } else if response {
+                            p.response = r.required_reply().and_then(|u| u.deadline);
+                        }
+                        r.phase
+                    });
+                    if let Phase::Cancel(code) = phase {
+                        return Ok(Action::Cancel(code));
                     }
                 } else {
                     if h.shared

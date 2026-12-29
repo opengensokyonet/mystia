@@ -7,7 +7,18 @@ use nitori_io::{ReceiveItem, SendItem, Value};
 mod packet;
 mod track;
 pub(super) use packet::Packets;
-pub(crate) use track::{Facts, Object, StagedHistory, StreamStart};
+pub(crate) use track::{Facts, Gaps, Object, StagedHistory, StreamStart};
+
+impl Config {
+    pub(crate) fn check_property_size(&self, size: u64) -> Result<()> {
+        if size > self.property_size {
+            return Err(SessionError::PropertyLimit {
+                limit: self.property_size,
+            });
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Limits {
@@ -296,8 +307,18 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             }
         }
     }
-    fn promote_readers(&mut self, e: &mut Effects<T, Z>) {
-        for reader in self.plane.readers.values_mut().filter(|r| r.unknown) {
+    fn promote_readers(
+        &mut self,
+        now: C::Instant,
+        next: &mut Option<C::Instant>,
+        e: &mut Effects<T, Z>,
+    ) {
+        let mut expired = vec![];
+        for (&id, reader) in self.plane.readers.iter_mut().filter(|(_, r)| r.unknown) {
+            if due(reader.expires, now, next) {
+                expired.push(id);
+                continue;
+            }
             if let Some(r) = self
                 .records
                 .values()
@@ -309,16 +330,21 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 self.wait.signal(Interest::Subgroup, e)
             }
         }
+        for id in expired {
+            self.plane.stop(id, StreamCode::CANCELLED, e)
+        }
     }
     fn receive(
         &mut self,
         header: SubgroupHeader,
         rx: T::Receive,
+        now: C::Instant,
         expires: Option<C::Instant>,
         e: &mut Effects<T, Z>,
     ) {
-        // Resolve staged priorities before comparing eviction candidates.
-        self.promote_readers(e);
+        // Only live streams compete for admission. Schedule deadlines after
+        // the last admission, when the set of surviving readers is known.
+        self.promote_readers(now, &mut None, e);
         let alias = TrackAlias(header.track_alias);
         let known = self
             .records
@@ -387,7 +413,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             .records
             .iter()
             .filter_map(|(&id, r)| {
-                (!r.publisher && r.track.is_some() && &r.track == track).then_some(id)
+                (!r.publisher
+                    && r.track.is_some()
+                    && &r.track == track
+                    && !matches!(r.phase, Phase::Cancel(_)))
+                .then_some(id)
             })
             .collect();
         for id in ids {
@@ -472,6 +502,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
             .shared
             .with(|s| (s.cfg.streams, s.cfg.message_timeout, s.cfg.alias_timeout));
         let now = h.clock.now();
+        let alias_expiry = deadline(&h.clock, now, alias);
         for _ in 0..16 {
             let Poll::Ready(rx) = self.accept.as_mut().poll(cx) else {
                 break;
@@ -554,8 +585,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                     ) {
                         Poll::Ready(Ok(Some(header))) => {
                             let rx = self.pending.remove(i).rx;
-                            let expires = h.after(alias);
-                            h.change(|s, e| s.receive(header, rx, expires, e));
+                            h.change(|s, e| s.receive(header, rx, now, alias_expiry, e));
                             continue;
                         }
                         Poll::Ready(Err(SessionError::Wire { source })) => {
@@ -638,9 +668,8 @@ impl<T: Transport, C: Clock> Data<T, C> {
             }
             poison.disarm();
         }
-        let tombstone = h.after(alias);
         h.change(|s, e| {
-            s.promote_readers(e);
+            s.promote_readers(now, next, e);
             let p = &mut s.plane;
             let known = |a| {
                 s.records
@@ -649,19 +678,11 @@ impl<T: Transport, C: Clock> Data<T, C> {
             };
             p.rejected.retain_mut(|(a, at)| {
                 if at.is_none() {
-                    *at = tombstone
+                    *at = alias_expiry
                 }
                 !known(*a) && !due(*at, now, next)
             });
             let mut remove = vec![];
-            for (&id, r) in &mut p.readers {
-                if due(r.expires, now, next) {
-                    remove.push(id)
-                }
-            }
-            for id in remove.drain(..) {
-                p.stop(id, StreamCode::CANCELLED, e)
-            }
             for (&id, w) in &mut p.writers {
                 if due(w.expires, now, next) {
                     remove.push(id)
@@ -671,7 +692,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                 p.reset(id, StreamCode::DELIVERY_TIMEOUT, e)
             }
         });
-        self.packets(h, cx, next)
+        self.packets(h, cx, now, alias_expiry, next)
     }
 }
 
