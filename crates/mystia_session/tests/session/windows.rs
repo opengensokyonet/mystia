@@ -696,3 +696,72 @@ fn datagram_property_limit_counts_nonminimal_wire_bytes() {
     assert_eq!(d.encode_with_property_size().unwrap().property_size, 2);
     assert!(once(p.a.h.receive_datagram()).is_pending());
 }
+
+#[test]
+fn first_object_timeouts_fall_back_to_each_subscription() {
+    for replay in [false, true] {
+        for (old, current) in [(2, 10), (10, 2)] {
+            let mut p = Pair::new(
+                mem::Config {
+                    manual_ack: true,
+                    ..Default::default()
+                },
+                Default::default(),
+            );
+            let mut subscribe = |ms| {
+                let sub = ready(p.a.h.subscribe(track(), vec![])).unwrap();
+                p.pump();
+                let tx = ready(p.b.h.accept_request()).unwrap();
+                tx.respond(
+                    vec![],
+                    props(Scope::Track, vec![integer(2, ms), integer(6, ms)]),
+                )
+                .unwrap();
+                p.pump();
+                (sub, tx)
+            };
+            let (_a, one) = subscribe(old);
+            let (_b, two) = subscribe(current);
+            for (group_id, disabled) in [(17, 6), (18, 2)] {
+                let mut h = SubgroupHeader {
+                    group_id,
+                    subgroup_id: SubgroupId::Explicit(9),
+                    ..header(one.alias().unwrap().get())
+                };
+                let mut writer = ready(one.open_subgroup(h)).unwrap();
+                let mut first = head(2, 1);
+                first.properties = props(Scope::Object, vec![integer(disabled, 0)]);
+                ready(writer.object(first.clone(), b(b"x"))).unwrap();
+                drop(writer);
+                p.pump();
+
+                h.track_alias = two.alias().unwrap().get();
+                h.first_object = replay;
+                let mut writer = ready(two.open_subgroup(h)).unwrap();
+                let send = writer.object(if replay { first } else { head(3, 1) }, b(b"x"));
+                let timeout = SessionError::Stream {
+                    code: StreamCode::DELIVERY_TIMEOUT,
+                };
+                p.clock.advance(5);
+                if disabled == 6 && current == 2 {
+                    assert_eq!(ready(send), Err(timeout));
+                    continue;
+                }
+                ready(send).unwrap();
+                writer.finish().unwrap();
+                p.pump();
+                let mut reader = ready(p.a.h.accept_subgroup()).unwrap();
+                let mut object = ready(reader.next()).unwrap().unwrap();
+                // Leave the FIN unacknowledged to exercise the subgroup timer.
+                p.clock.advance(if disabled == 6 { 11 } else { 5 });
+                p.pump();
+                let chunk = ready(object.read_chunk(NonZeroUsize::MIN));
+                if disabled == 2 && current == 2 {
+                    assert_eq!(chunk, Err(timeout));
+                } else {
+                    assert_eq!(chunk, Ok(Some(b(b"x"))));
+                }
+            }
+        }
+    }
+}

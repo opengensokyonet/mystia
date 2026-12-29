@@ -218,6 +218,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
         return Ok(Action::Cancel(StreamCode::GOING_AWAY));
     }
     let mut received = false;
+    let mut response = false;
     if !p.eof {
         match p
             .input
@@ -251,7 +252,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                     } else {
                         None
                     };
-                    let response = matches!(
+                    response = matches!(
                         d.message,
                         Message::RequestOk { .. }
                             | Message::RequestError { .. }
@@ -266,20 +267,6 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                             e,
                         )
                     })?;
-                    // A read or its notification can cancel the request.
-                    // Its outstanding reply deadlines no longer apply.
-                    let phase = h.shared.with(|s| {
-                        let r = &s.records[&id];
-                        if r.late() {
-                            p.response = None;
-                        } else if response {
-                            p.response = r.required_reply().and_then(|u| u.deadline);
-                        }
-                        r.phase
-                    });
-                    if let Phase::Cancel(code) = phase {
-                        return Ok(Action::Cancel(code));
-                    }
                 } else {
                     if h.shared
                         .with(|s| s.records.values().filter(|r| !r.local).count() >= s.cfg.requests)
@@ -333,6 +320,22 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
             Poll::Ready(Err(SessionError::Wire { source })) => return Err(violation(source)),
             Poll::Ready(Err(SessionError::Stream { code })) => return Ok(Action::Cancel(code)),
             Poll::Ready(Err(_)) => return Ok(Action::Cancel(StreamCode::CANCELLED)),
+        }
+    }
+    // Even a partial read can wake a caller that cancels this request.
+    // Check after all read notifications and before either deadline.
+    if let Some(id) = p.id {
+        let phase = h.shared.with(|s| {
+            let r = &s.records[&id];
+            if r.late() {
+                p.response = None;
+            } else if response {
+                p.response = r.required_reply().and_then(|u| u.deadline);
+            }
+            r.phase
+        });
+        if let Phase::Cancel(code) = phase {
+            return Ok(Action::Cancel(code));
         }
     }
     if due(p.response, now, next) || due(p.read, now, next) {

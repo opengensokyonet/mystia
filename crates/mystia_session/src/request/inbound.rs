@@ -180,7 +180,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
     ) -> core::result::Result<RequestId, Code> {
         let m = d.message;
         let mut error = self.validate_start(&m, e)?;
-        let (id, ns, _) = fields(&m);
+        let (id, ns, parameters) = fields(&m);
         let id = RequestId(id);
         if d.request_error.is_some() {
             error = Some(RequestCode::INVALID_FILTER)
@@ -214,13 +214,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         if let Some(code) = error {
             r.reject(code, self.peer_limit)
                 .map_err(|_| Code::INTERNAL_ERROR)?;
-        } else {
-            self.incoming.push_back(id);
-            self.wait.signal(Interest::Request, e);
         }
         self.records.insert(id, r);
         if error.is_some() {
             self.stop_data(id, StreamCode::CANCELLED, e)
+        } else if self.receive_largest(id, parameters, e) {
+            self.incoming.push_back(id);
+            self.wait.signal(Interest::Request, e);
         }
         Ok(id)
     }
@@ -233,29 +233,19 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         e: &mut Effects<T, Z>,
     ) -> core::result::Result<(), Code> {
         let m = d.message;
-        if self.records[&id].late() {
+        let r = &self.records[&id];
+        if r.late() {
             return Err(Code::UNEXPECTED_MESSAGE);
         }
-        // Reading the frame can wake a caller that cancels the request.
-        // Preserve consumed request IDs and response confirmations without
-        // publishing another event or reactivating the request.
-        let cancelled = matches!(self.records[&id].phase, Phase::Cancel(_));
-        if cancelled
-            && !matches!(
-                m,
-                Message::SubscribeOk { .. }
-                    | Message::RequestOk { .. }
-                    | Message::RequestError { .. }
-            )
-        {
-            if let Message::RequestUpdate { request_id, .. } = m {
-                self.check_id(request_id)?;
-            }
-            return Ok(());
-        }
+        // A read can reenter cancel() from Pending or Live. Authorization
+        // still distinguishes those phases for validating the consumed frame.
+        let cancelled = matches!(r.phase, Phase::Cancel(_));
+        let live = r.live() || cancelled && r.authorization == Authorization::Accepted;
+        let pending =
+            r.phase == Phase::Pending || cancelled && r.authorization == Authorization::Pending;
+        let initial = r.authorization == Authorization::Pending && r.local && r.initial_sent;
         if let Message::RequestUpdate { request_id, .. } = &m {
-            let r = &self.records[&id];
-            if !(r.live() || r.draining() && !r.late())
+            if !(live || r.draining())
                 || !can_update(&r.initial, !r.local, !r.publisher && r.track.is_some())
             {
                 return Err(Code::UNEXPECTED_MESSAGE);
@@ -263,20 +253,6 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             self.check_id(*request_id)?
         }
         let r = &self.records[&id];
-        let live = r.live();
-        let initial = r.authorization == Authorization::Pending && r.local && r.initial_sent;
-        if initial
-            && let Message::SubscribeOk {
-                properties: Err(_), ..
-            } = &m
-            && !r.publisher
-            && !r.namespace()
-        {
-            self.peer.tokens.response(id);
-            let track = r.track.clone();
-            self.malformed_track(&track, e);
-            return Ok(());
-        }
         if let Message::SubscribeOk { alias, .. } = &m
             && initial
             && !r.namespace()
@@ -298,19 +274,32 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 if !uri.is_empty() && self.cfg.role == Role::Server {
                     return Err(Code::ROLE_VIOLATION);
                 }
+                if cancelled {
+                    return Ok(());
+                }
                 r.remote_goaway = true;
             }
             Message::SubscribeOk {
                 alias, properties, ..
             } if initial && !r.namespace() && !r.publisher => {
                 self.peer.tokens.response(id);
+                let alias = TrackAlias(*alias);
+                if let Phase::Cancel(code) = r.phase {
+                    // The alias was unknown when cancel() detached this request.
+                    self.detach(id, Some(alias), code, e);
+                } else {
+                    r.alias = Some(alias);
+                }
+                let Ok(p) = properties else {
+                    let track = self.records[&id].track.clone();
+                    self.malformed_track(&track, e);
+                    return Ok(());
+                };
                 if cancelled {
                     return Ok(());
                 }
-                r.alias = Some(TrackAlias(*alias));
-                if let Ok(p) = properties
-                    && p.mandatory_keys().next().is_none()
-                {
+                let r = self.records.get_mut(&id).unwrap();
+                if p.mandatory_keys().next().is_none() {
                     r.dynamic = dynamic(p);
                     r.authorization = Authorization::Accepted;
                     r.sender.properties(p);
@@ -401,11 +390,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 if r.last_peer.is_some_and(|n| n.0 >= *request_id) {
                     return Err(Code::INVALID_REQUEST_ID);
                 }
-                r.last_peer = Some(RequestId(*request_id));
                 r.check_update(parameters, !r.publisher && r.track.is_some())
                     .map_err(|_| Code::INVALID_PARAMETER)?;
                 let reject =
                     validate(parameters)?.or(d.request_error.map(|_| RequestCode::INVALID_FILTER));
+                if !cancelled {
+                    r.last_peer = Some(RequestId(*request_id));
+                }
                 if fin_sent || r.done_committed() {
                     // This update crossed a committed DONE or FIN. Validate its
                     // direction, ID and parameters without appending a reply.
@@ -413,6 +404,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 }
                 if r.updates.len() >= self.cfg.updates {
                     return Err(Code::TOO_MANY_REQUEST_UPDATES);
+                }
+                if cancelled {
+                    return Ok(());
                 }
                 let reject = reject.or_else(|| r.draining().then_some(RequestCode::NOT_SUPPORTED));
                 let Some(charge) = r.reserve_update(parameters, d.body.len(), self.cfg.event_bytes)
@@ -440,17 +434,21 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 if !r.notify_allowed(Notification::Receive, Proposer::Subscriber, parameters) {
                     return Err(Code::INVALID_PARAMETER);
                 }
+                if cancelled {
+                    return Ok(());
+                }
             }
             Message::PublishDone { status, .. }
                 if r.track.is_some()
                     && !r.late()
                     && !r.publisher
-                    && (live
-                        || r.phase == Phase::UpdateFailed
-                        || !r.local && r.phase == Phase::Pending) =>
+                    && (live || r.phase == Phase::UpdateFailed || !r.local && pending) =>
             {
                 if r.phase == Phase::UpdateFailed && *status != PublishDoneCode::UPDATE_FAILED {
                     return Err(Code::PROTOCOL_VIOLATION);
+                }
+                if cancelled {
+                    return Ok(());
                 }
                 r.withdraw_queued(&mut self.peer.tokens, &mut e.commands);
                 r.publication = Publication::Received(late.ok_or(Code::INTERNAL_ERROR)?);
@@ -460,6 +458,14 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         if let Some(p) = accepted {
             self.apply_update(id, &p, e);
             e.parameters.push(p);
+        }
+        if deliver
+            && let Message::SubscribeOk { parameters, .. }
+            | Message::RequestOk { parameters, .. }
+            | Message::PublishStateNotify { parameters } = &m
+            && !self.receive_largest(id, parameters, e)
+        {
+            return Ok(());
         }
         let r = self.records.get_mut(&id).unwrap();
         if deliver {

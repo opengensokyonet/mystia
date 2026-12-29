@@ -40,10 +40,29 @@ fn value(p: &PropertyIndex, key: u64) -> Option<u64> {
 pub(super) fn priority(p: &PropertyIndex) -> u8 {
     value(p, PUBLISHER_PRIORITY).unwrap_or(128) as u8
 }
+// An explicit zero disables the publisher timeout. Only absence inherits it.
+#[derive(Default, Clone, Copy)]
+pub(super) struct TimeoutOverrides {
+    object: Option<u64>,
+    subgroup: Option<u64>,
+}
+impl TimeoutOverrides {
+    pub fn read(p: &PropertyIndex) -> Self {
+        Self {
+            object: value(p, OBJECT_TIMEOUT),
+            subgroup: value(p, SUBGROUP_TIMEOUT),
+        }
+    }
+    pub fn resolve(self, track: Limits) -> Limits {
+        Limits {
+            object: self.object.unwrap_or(track.object),
+            subgroup: self.subgroup.unwrap_or(track.subgroup),
+        }
+    }
+}
 impl Limits {
     pub fn properties(&mut self, p: &PropertyIndex) {
-        self.object = value(p, OBJECT_TIMEOUT).unwrap_or(self.object);
-        self.subgroup = value(p, SUBGROUP_TIMEOUT).unwrap_or(self.subgroup)
+        *self = TimeoutOverrides::read(p).resolve(*self);
     }
     pub fn update(&mut self, p: &[Parameter], paused: &mut bool) {
         for v in p {

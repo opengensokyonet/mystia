@@ -62,8 +62,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 r.sender
             } else {
                 explicit
-                    .and_then(|n| s.subgroup_sender(self.id, header.group_id, n))
+                    .and_then(|n| s.subgroup_overrides(self.id, header.group_id, n))
                     .ok_or(SessionError::FirstObject)?
+                    .resolve(r.sender)
             };
             Ok((sender, header.priority.unwrap_or(r.priority)))
         };
@@ -459,20 +460,21 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
             }
             let encoded = head.encode_with_property_size(io.header.properties, c.previous)?;
             let bytes = encoded.value;
-            let mut sender = io.sender;
-            // §5.2 binds both publisher timeouts to the subgroup, across resets.
-            if c.previous.is_none() && io.header.first_object {
-                sender.properties(&head.properties);
-                if let Some(committed) = io.h.shared.with(|s| {
-                    s.subgroup_sender(
-                        io.owner,
-                        io.header.group_id,
-                        io.subgroup.unwrap_or(head.object_id),
-                    )
-                }) {
-                    sender = committed;
-                }
-            }
+            // §5.2 shares only explicit first-object properties across subscriptions.
+            let overrides = if c.previous.is_none() && io.header.first_object {
+                io.h.shared
+                    .with(|s| {
+                        s.subgroup_overrides(
+                            io.owner,
+                            io.header.group_id,
+                            io.subgroup.unwrap_or(head.object_id),
+                        )
+                    })
+                    .unwrap_or_else(|| data::TimeoutOverrides::read(&head.properties))
+            } else {
+                data::TimeoutOverrides::default()
+            };
+            let sender = overrides.resolve(io.sender);
             let receiver =
                 io.h.shared
                     .with(|s| s.records.get(&io.owner).map(|r| r.receiver))
@@ -512,7 +514,7 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
                     },
                     subgroup,
                     priority: w.slot.priority,
-                    start: data::StreamStart::from_header(first, io.header.first_object, sender),
+                    start: data::StreamStart::from_header(first, io.header.first_object, overrides),
                     status: head.status,
                     group_end: false,
                     fin: false,

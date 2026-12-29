@@ -286,7 +286,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                 start: data::StreamStart::from_header(
                     self.cursor.previous.is_none(),
                     self.header.first_object,
-                    Limits::default(),
+                    data::TimeoutOverrides::default(),
                 ),
                 status,
                 group_end: fin && self.header.end_of_group,

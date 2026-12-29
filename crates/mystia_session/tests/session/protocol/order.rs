@@ -771,3 +771,39 @@ fn unnegotiated_empty_filters_are_rejected_before_authorization() {
         assert_eq!(r.end.h.end(), None);
     }
 }
+
+#[test]
+fn largest_in_a_prior_gap_cancels_the_track_in_either_order() {
+    use mystia_wire::params::Location;
+    for gap_first in [false, true] {
+        let mut r = raw(Default::default(), vec![]);
+        let (mut stream, mut sub) = subscription(&mut r);
+        let mut claim = packet(2);
+        if let Datagram::Object { properties, .. } = &mut claim {
+            *properties = Ok(props(Scope::Object, vec![integer(0x3e, 2)]));
+        }
+        let announcement = M::PublishStateNotify {
+            parameters: vec![P::LargestObject(Location {
+                group: 37,
+                object: 2,
+            })],
+        };
+        if gap_first {
+            inject_packet(&r.peer, claim.encode().unwrap().into());
+            r.end.pump();
+            assert_eq!(ready(r.end.h.receive_datagram()), Ok(claim));
+            write(&mut stream.send, &encode(announcement));
+        } else {
+            write(&mut stream.send, &encode(announcement.clone()));
+            r.end.pump();
+            assert_eq!(ready(sub.next()), Ok(Some(Event::Message(announcement))));
+            inject_packet(&r.peer, claim.encode().unwrap().into());
+        }
+        r.end.pump();
+        assert_eq!(
+            ready(sub.next()),
+            Ok(Some(Event::Cancelled(StreamCode::MALFORMED_TRACK)))
+        );
+        assert_eq!(r.end.h.end(), None);
+    }
+}

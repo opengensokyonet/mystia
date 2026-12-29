@@ -177,3 +177,37 @@ fn group_gap_survives_object_history_eviction() {
         Err(SessionError::MalformedTrack)
     );
 }
+
+#[test]
+fn prior_gaps_cannot_cover_announced_largest() {
+    use mystia_wire::params::Location;
+    for (group, key) in [(10, 0x3e), (8, 0x3c)] {
+        let mut p = pair();
+        let mut sub = ready(p.a.h.subscribe(track(), vec![])).unwrap();
+        p.pump();
+        let tx = ready(p.b.h.accept_request()).unwrap();
+        tx.respond(
+            vec![P::LargestObject(Location { group, object: 8 })],
+            track_props(),
+        )
+        .unwrap();
+        p.pump();
+        assert!(matches!(
+            ready(sub.next()),
+            Ok(Some(Event::Message(M::SubscribeOk { .. })))
+        ));
+        let claim = datagram(10, 10, vec![integer(key, 2)]);
+        assert_eq!(
+            ready(tx.send_datagram(claim.clone())),
+            Err(SessionError::MalformedTrack)
+        );
+        inject_packet(&p.b.io, claim.encode().unwrap().into());
+        p.pump();
+        assert_eq!(
+            ready(sub.next()),
+            Ok(Some(Event::Cancelled(StreamCode::MALFORMED_TRACK)))
+        );
+        assert!(once(p.a.h.receive_datagram()).is_pending());
+        assert_eq!(p.a.h.end(), None);
+    }
+}

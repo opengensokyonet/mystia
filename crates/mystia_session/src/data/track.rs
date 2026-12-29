@@ -18,7 +18,7 @@ struct Subgroup {
 }
 struct First {
     id: u64,
-    sender: Limits,
+    overrides: TimeoutOverrides,
 }
 pub(crate) struct StagedHistory {
     owner: RequestId,
@@ -40,16 +40,16 @@ pub(crate) struct Facts {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum StreamStart {
-    Original(Limits),
+    Original(TimeoutOverrides),
     Continuation,
     NotStart,
 }
 impl StreamStart {
-    pub fn from_header(first_head: bool, first_object: bool, sender: Limits) -> Self {
+    pub fn from_header(first_head: bool, first_object: bool, overrides: TimeoutOverrides) -> Self {
         if !first_head {
             Self::NotStart
         } else if first_object {
-            Self::Original(sender)
+            Self::Original(overrides)
         } else {
             Self::Continuation
         }
@@ -152,6 +152,15 @@ impl Facts {
             modes: VecDeque::new(),
         }
     }
+    fn in_gap(&self, at: Location) -> bool {
+        self.modes
+            .iter()
+            .any(|seen| seen.gaps.conflicts(seen.location, at))
+            || self
+                .groups
+                .iter()
+                .any(|(&id, group)| Gaps::covers(id, group.prior_gap.unwrap_or(0), at.group))
+    }
     // §§10.8–10.9. A claim can precede or follow the object that disproves it.
     // Group facts and object modes have independent eviction budgets.
     fn check_history(&self, v: Object) -> Result<()> {
@@ -160,16 +169,20 @@ impl Facts {
         let inconsistent = |old| matches!((gaps.group, old), (Some(a), Some(b)) if a != b);
         if gaps.group.is_some_and(|n| n > at.group)
             || gaps.object > at.object
+            || self.in_gap(at)
             || self.modes.iter().any(|seen| {
                 gaps.conflicts(at, seen.location)
-                    || seen.gaps.conflicts(seen.location, at)
                     || at.group == seen.location.group && inconsistent(seen.gaps.group)
                     || at == seen.location && seen.subgroup != v.subgroup
             })
-            || self.groups.iter().any(|(&id, group)| {
-                Gaps::covers(at.group, gaps.group.unwrap_or(0), id)
-                    || Gaps::covers(id, group.prior_gap.unwrap_or(0), at.group)
+            || gaps.group.is_some_and(|gap| {
+                gap != 0
+                    && self
+                        .groups
+                        .keys()
+                        .any(|&id| Gaps::covers(at.group, gap, id))
             })
+            || self.largest.is_some_and(|l| gaps.conflicts(at, l))
             || self.normal.is_some_and(|l| gaps.conflicts(at, l))
             || self.end.is_some_and(|l| gaps.conflicts(at, l))
         {
@@ -282,10 +295,10 @@ impl Facts {
                 }
             });
             sub.largest = sub.largest.max(at.object);
-            if let StreamStart::Original(sender) = v.start {
+            if let StreamStart::Original(overrides) = v.start {
                 sub.first.get_or_insert(First {
                     id: at.object,
-                    sender,
+                    overrides,
                 });
             }
             if v.fin {
@@ -374,19 +387,19 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         let reservation = self.reserve_object(id, object)?;
         self.settle(reservation, commit)
     }
-    pub(crate) fn subgroup_sender(
+    pub(crate) fn subgroup_overrides(
         &self,
         id: RequestId,
         group: u64,
         subgroup: u64,
-    ) -> Option<Limits> {
+    ) -> Option<TimeoutOverrides> {
         let r = self.records.get(&id)?;
         let facts = self
             .history
             .iter()
             .find(|v| v.publisher == r.publisher && Some(&v.track) == r.track.as_ref())?;
         let sub = facts.groups.get(&group)?.subgroups.get(&subgroup)?;
-        Some(sub.first.as_ref()?.sender)
+        Some(sub.first.as_ref()?.overrides)
     }
     fn active_history(&self, facts: &Facts) -> bool {
         self.records
@@ -404,6 +417,36 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             .position(|v| !v.busy && !self.active_history(v))
             .map(Some)
             .ok_or(SessionError::TrackCapacity)
+    }
+    // A publisher can announce an object before its data arrives, or after
+    // another stream has already delivered a gap covering that location.
+    pub(crate) fn receive_largest(
+        &mut self,
+        owner: RequestId,
+        parameters: &[Parameter],
+        e: &mut Effects<T, Z>,
+    ) -> bool {
+        let r = &self.records[&owner];
+        if r.publisher || r.track.is_none() {
+            return true;
+        }
+        let Some(at) = parameters.iter().find_map(|p| match p {
+            Parameter::LargestObject(at) => Some(*at),
+            _ => None,
+        }) else {
+            return true;
+        };
+        if self
+            .history
+            .iter()
+            .any(|f| !f.publisher && Some(&f.track) == r.track.as_ref() && f.in_gap(at))
+        {
+            let track = r.track.clone();
+            self.malformed_track(&track, e);
+            return false;
+        }
+        self.announce(owner, at);
+        true
     }
     pub(crate) fn announce(&mut self, owner: RequestId, at: Location) {
         self.observe(owner, at.group, at.object);
