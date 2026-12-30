@@ -9,7 +9,11 @@ struct Loan<'a, T: Transport, C: Clock, Z: Synchronization> {
 impl<'a, T: Transport, C: Clock, Z: Synchronization> Loan<'a, T, C, Z> {
     fn acquire(h: &'a SessionHandle<T, C, Z>, owner: RequestId) -> Result<Self> {
         h.shared.with(|s| {
-            let r = s.records.get_mut(&owner).ok_or(SessionError::Closed)?;
+            s.open()?;
+            let r = s
+                .records
+                .get_mut(&owner)
+                .ok_or(SessionError::RequestEnded)?;
             r.in_flight = r.in_flight.checked_add(1).ok_or(SessionError::Exhausted)?;
             Ok(Self { h, owner })
         })
@@ -42,6 +46,8 @@ pub struct SubgroupWriter<T: Transport, C: Clock, Z: Synchronization = SyncMode>
 }
 impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     /// Open one subgroup for this publication. The alias must match this request.
+    /// Revocation while waiting for credit returns [`SessionError::PublicationEnded`].
+    /// A temporary pause returns [`SessionError::NotPublishing`].
     pub async fn open_subgroup(&self, header: SubgroupHeader) -> Result<SubgroupWriter<T, C, Z>> {
         let explicit = match header.subgroup_id {
             SubgroupId::Zero => Some(0),
@@ -54,7 +60,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 .records
                 .get(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::RequestEnded)?;
             if !r.publishing() || r.alias != Some(TrackAlias(header.track_alias)) {
                 return Err(SessionError::NotPublishing);
             }
@@ -91,12 +97,21 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })?;
         let mut opening = pin!(self.h.io.open_unidirectional());
         let mut revoked = pin!(self.h.wait_for(Interest::Revoke(self.id), |s| {
-            (!s.records.get(&self.id).is_some_and(Record::publishing)).then_some(())
+            // Let wait_for report session shutdown even after it removes all records.
+            s.open().ok()?;
+            match s
+                .records
+                .get(&self.id)
+                .filter(|r| r.generation == self.generation)
+            {
+                Some(r) if r.publishing() => None,
+                Some(r) if r.live() && r.paused => Some(SessionError::NotPublishing),
+                _ => Some(SessionError::PublicationEnded),
+            }
         }));
         let (opening_loan, opened) = poll_fn(|cx| {
             if let Poll::Ready(result) = revoked.as_mut().poll(cx) {
-                result?;
-                return Poll::Ready(Err(SessionError::Closed));
+                return Poll::Ready(Err(result?));
             }
             let loan = Loan::acquire(&self.h, self.id)?;
             self.h.shared.with(check)?;
@@ -190,7 +205,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
         let mut fresh = Some(target);
         let cx = &mut Context::from_waker(&relay);
         let now = self.h.clock.now();
-        let _loan = Loan::acquire(&self.h, self.owner).map_err(|_| ended(&self.terminal))?;
+        let _loan = Loan::acquire(&self.h, self.owner)
+            .map_err(|err| self.terminal.0.with(|t| t.clone()).unwrap_or(err))?;
         let (mut tx, reservation) = self.h.change(|s, e| {
             s.open()?;
             let w = s
@@ -271,7 +287,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
         while !b.is_empty() {
             poll_fn(|cx| self.write(cx, &mut b))
                 .await?
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::WriterEnded)?;
         }
         Ok(())
     }
@@ -283,15 +299,40 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
             }
         })
     }
+    fn ensure_writable(&self) -> Result<()> {
+        if self.complete {
+            return Err(SessionError::WriterEnded);
+        }
+        if let Some(err) = self.terminal.0.with(|t| t.clone()) {
+            return Err(err);
+        }
+        if self.cursor.remaining != 0 {
+            return Err(SessionError::PayloadLength);
+        }
+        Ok(())
+    }
+    fn abandon_payload(&mut self) {
+        if self.cursor.remaining != 0 {
+            self.h.change(|s, e| {
+                s.plane.reset(self.key, StreamCode::CANCELLED, e);
+                s.kick(e);
+            });
+        }
+    }
     /// Submit a complete head and begin its delivery clock immediately.
+    /// Dropping the returned sink with bytes outstanding resets this subgroup.
     pub fn begin(
         &mut self,
         head: ObjectHead,
     ) -> impl Future<Output = Result<ObjectPayloadSink<&mut Self>>> {
         let at = self.h.clock.now();
-        Begin(head, at).encode_into(self)
+        async move {
+            let host = Begin(head, at).encode_into(self).await?;
+            Ok(ObjectPayloadSink(host, |io| io.abandon_payload()))
+        }
     }
     /// Send a complete object from any contiguous or segmented byte buffer.
+    /// Cancelling after any header progress resets an unfinished object stream.
     pub fn object(
         &mut self,
         head: ObjectHead,
@@ -308,7 +349,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
             while payload.has_remaining() {
                 poll_fn(|cx| Pin::new(&mut sink).poll_write(cx, &mut payload, &()))
                     .await?
-                    .ok_or(SessionError::Closed)?;
+                    .ok_or(SessionError::WriterEnded)?;
             }
             Ok(())
         }
@@ -317,14 +358,10 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
     /// A busy track leaves the writer open for retry. After success the
     /// writer is closed and the driver owns the endpoint.
     pub fn finish(&mut self) -> Result<()> {
-        if self.complete {
-            return Err(SessionError::Closed);
-        }
+        self.ensure_writable()?;
         let now = self.h.clock.now();
-        if self.cursor.remaining != 0 {
-            return Err(SessionError::PayloadLength);
-        }
-        let _loan = Loan::acquire(&self.h, self.owner).map_err(|_| ended(&self.terminal))?;
+        let _loan = Loan::acquire(&self.h, self.owner)
+            .map_err(|err| self.terminal.0.with(|t| t.clone()).unwrap_or(err))?;
         let (mut tx, ms, reservation, final_object) = self.h.shared.with(|s| {
             s.open()?;
             let w = s
@@ -444,20 +481,15 @@ struct Begin<I>(ObjectHead, I);
 impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
     EncodeOn<&'x mut &'a mut SubgroupWriter<T, C, Z>> for Begin<C::Instant>
 {
-    type Output = ObjectPayloadSink<&'a mut SubgroupWriter<T, C, Z>>;
+    type Output = Host<&'a mut SubgroupWriter<T, C, Z>>;
     type Error = SessionError;
     type Encoded = MaybeKeepsIo<Self::Output>;
     type EncodingOn = impl Future<Output = Result<Self::Encoded>>;
     fn encode_on(self, io: &'x mut &'a mut SubgroupWriter<T, C, Z>) -> Self::EncodingOn {
         async move {
-            if io.complete {
-                return Err(SessionError::Closed);
-            }
+            io.ensure_writable()?;
             let Begin(head, at) = self;
             let c = &io.cursor;
-            if c.remaining != 0 {
-                return Err(SessionError::PayloadLength);
-            }
             let encoded = head.encode_with_property_size(io.header.properties, c.previous)?;
             let bytes = encoded.value;
             // §5.2 shares only explicit first-object properties across subscriptions.
@@ -491,7 +523,7 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
                     .writers
                     .get(&io.key)
                     .ok_or_else(|| ended(&io.terminal))?;
-                let r = s.records.get(&io.owner).ok_or(SessionError::Closed)?;
+                let r = s.records.get(&io.owner).ok_or(SessionError::RequestEnded)?;
                 if first && subgroup.is_some_and(|n| r.completed.contains(&(group, n))) {
                     return Err(SessionError::DuplicateSubgroup);
                 }
@@ -538,7 +570,7 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
             while !guard.bytes.is_empty() {
                 poll_fn(|cx| io.write(cx, &mut guard.bytes))
                     .await?
-                    .ok_or(SessionError::Closed)?;
+                    .ok_or(SessionError::WriterEnded)?;
             }
             guard.complete = true;
             io.sender = sender;
@@ -548,17 +580,26 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
             if head.length == 0 {
                 io.clear()
             }
-            Ok(MaybeKeepsIo::new(|io| ObjectPayloadSink(Host(io))))
+            Ok(MaybeKeepsIo::new(Host))
         }
     }
 }
-/// Bounded streaming sink supporting nitori_io writes and codec payloads.
-pub struct ObjectPayloadSink<S>(pub(super) Host<S>);
-impl<S> MapIo for ObjectPayloadSink<S> {
+// Only the staged codec can replace the IO. Once attached, the sink owns
+// cancellation for the entire payload, independently of individual writes.
+impl<S> MapIo for Host<S> {
     type Io = S;
-    type With<U> = ObjectPayloadSink<U>;
+    type With<U> = Host<U>;
     fn map_io<U>(self, f: impl FnOnce(S) -> U) -> Self::With<U> {
-        ObjectPayloadSink(Host(f(self.0.0)))
+        Host(f(self.0))
+    }
+}
+/// Bounded streaming sink supporting nitori_io writes and codec payloads.
+/// Dropping an incomplete sink resets the physical subgroup. Cancelling a
+/// single write while retaining the sink leaves the remaining payload writable.
+pub struct ObjectPayloadSink<S>(pub(super) Host<S>, fn(&mut S));
+impl<S> Drop for ObjectPayloadSink<S> {
+    fn drop(&mut self) {
+        (self.1)(&mut self.0.0);
     }
 }
 
@@ -604,7 +645,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> ObjectPayloadSink<&mut Subgroup
         while !bytes.is_empty() {
             poll_fn(|cx| Pin::new(&mut *self).poll_write(cx, &mut bytes, &()))
                 .await?
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::WriterEnded)?;
         }
         Ok(())
     }

@@ -37,7 +37,7 @@ impl Waiters {
                 .queue
                 .iter_mut()
                 .find(|r| r.id == id)
-                .ok_or(SessionError::Closed)?;
+                .expect("only dropping the owning ticket removes its wait entry");
             e.retired
                 .extend(core::mem::replace(&mut row.waker, fresh.take()));
         } else {
@@ -131,8 +131,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
                     ticket.consumed = true;
                     return Poll::Ready(Ok(v));
                 }
-                if s.ended || (key != Interest::End && (s.transport_closing || s.close.is_some())) {
-                    return Poll::Ready(Err(SessionError::Closed));
+                if s.completion.is_some() || s.transport_closing || s.close.is_some() {
+                    return Poll::Ready(Err(s.protocol_error().unwrap_or(SessionError::Closed)));
                 }
                 s.wait
                     .register(&mut ticket.id, key, &mut fresh, s.cfg.waiters, e)?;

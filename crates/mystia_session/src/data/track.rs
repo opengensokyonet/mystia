@@ -477,9 +477,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         }
     }
     pub(crate) fn reserve_object(&mut self, id: RequestId, object: Object) -> Result<Reservation> {
-        let r = self.records.get(&id).ok_or(SessionError::Closed)?;
+        let r = self.records.get(&id).ok_or(SessionError::RequestEnded)?;
         let publisher = r.publisher;
-        let track = r.track.as_ref().ok_or(SessionError::Closed)?;
+        let track = r.track.as_ref().ok_or(SessionError::NotPublishing)?;
         if self
             .staging
             .iter()

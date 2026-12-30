@@ -319,7 +319,10 @@ fn waiting_open_is_revoked_even_without_stream_credit() {
     sub.cancel();
     p.pump();
     assert_eq!(wake.0.load(Ordering::SeqCst), 1);
-    assert!(matches!(ready(waiting), Err(SessionError::Closed)))
+    assert!(matches!(
+        ready(waiting),
+        Err(SessionError::PublicationEnded)
+    ))
 }
 #[test]
 fn priority_eviction_and_clean_close() {
@@ -764,4 +767,38 @@ fn first_object_timeouts_fall_back_to_each_subscription() {
             }
         }
     }
+}
+
+#[test]
+fn dropping_pending_sink_releases_and_wakes_outside_session_borrow() {
+    let mut p = Pair::new(
+        mem::Config {
+            window: 8,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let (_sub, tx) = p.subscribe(vec![]);
+    let mut writer = open(&tx);
+    p.pump();
+    let mut sink = ready(writer.begin(head(1, 32))).unwrap();
+    p.pump();
+    let mut reader = ready(p.a.h.accept_subgroup()).unwrap();
+    let _payload = ready(reader.next()).unwrap().unwrap();
+    ready(sink.write(b(b"abcdefgh"))).unwrap();
+
+    REENTER.with(|h| h.replace(Some(p.b.h.clone())));
+    let signal = Arc::new(Flag::default());
+    let probe = Waker::from(Arc::new(Probe(signal.clone())));
+    assert!(
+        Pin::new(&mut sink)
+            .poll_write(&mut Context::from_waker(&probe), &mut b(b"x"), &())
+            .is_pending()
+    );
+    drop(probe);
+    assert_eq!(signal.1.load(Ordering::SeqCst), 0);
+    drop(sink);
+    assert_eq!(signal.0.load(Ordering::SeqCst), 1);
+    assert_eq!(signal.1.load(Ordering::SeqCst), 1);
+    REENTER.with(|h| h.replace(None));
 }

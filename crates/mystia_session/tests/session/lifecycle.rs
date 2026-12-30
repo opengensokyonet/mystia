@@ -199,16 +199,25 @@ fn datagram_admission_and_withdrawal_are_atomic() {
     assert_eq!(ready(p.a.h.receive_datagram()), Ok(d))
 }
 #[test]
-fn queued_packet_rechecks_pause() {
-    let mut p = pair();
+fn queued_packet_and_open_recheck_pause() {
+    let mut p = Pair::new(
+        mem::Config {
+            unidirectional: 1,
+            ..Default::default()
+        },
+        Default::default(),
+    );
     let (sub, mut tx) = p.subscribe(vec![]);
     sub.update(vec![P::Paused(1)]).unwrap();
     p.pump();
     ready(tx.next()).unwrap();
+    let mut opening = Box::pin(tx.open_subgroup(header(tx.alias().unwrap().get())));
+    assert!(once(&mut opening).is_pending());
     let mut f = Box::pin(tx.send_datagram(packet(tx.alias().unwrap().get())));
     assert!(once(&mut f).is_pending());
     tx.accept().unwrap();
     p.pump();
+    assert_eq!(ready(opening).err(), Some(SessionError::NotPublishing));
     assert_eq!(ready(f), Err(SessionError::NotPublishing));
     assert!(once(p.a.h.receive_datagram()).is_pending())
 }
@@ -405,7 +414,11 @@ fn explicit_local_synchronization_builds_in_both_feature_sets() {
     )
     .unwrap();
     drop(d);
-    assert_eq!(h.end(), Some(SessionCode::NO_ERROR))
+    assert_eq!(h.end(), None);
+    assert_eq!(
+        ready(h.close(SessionCode::NO_ERROR, Bytes::new())),
+        Err(SessionError::DriverDropped)
+    )
 }
 
 #[test]
@@ -635,7 +648,10 @@ fn done_revokes_open_credit_wait_without_waiting_for_another_application_poll() 
         ready(sub.next()),
         Ok(Some(Event::Message(M::PublishDone { count: 0, .. })))
     ));
-    assert!(matches!(ready(opening), Err(SessionError::Closed)))
+    assert!(matches!(
+        ready(opening),
+        Err(SessionError::PublicationEnded)
+    ))
 }
 
 #[test]
@@ -663,4 +679,208 @@ fn setup_transport_error_and_local_validation_remain_distinct() {
             .downcast_ref::<mystia_transport::DatagramLimitsError<mem::MemoryError>>(),
         Some(mystia_transport::DatagramLimitsError::Unsupported)
     ));
+}
+
+#[test]
+fn publication_revocation_is_scoped_to_one_of_two_requests() {
+    let mut p = Pair::new(
+        mem::Config {
+            unidirectional: 1,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let (_first, tx) = p.subscribe(vec![]);
+    let (_second, other) = p.subscribe(vec![]);
+    let alias = tx.alias().unwrap().get();
+    let mut opening = Box::pin(tx.open_subgroup(header(alias)));
+    let mut sending = Box::pin(tx.send_datagram(packet(alias)));
+    let wake = Arc::new(Flag::default());
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(opening.as_mut().poll(&mut cx).is_pending());
+    assert!(sending.as_mut().poll(&mut cx).is_pending());
+    tx.publish_done(PublishDoneCode::TRACK_ENDED).unwrap();
+    assert_eq!(wake.0.load(Ordering::SeqCst), 2);
+    assert_eq!(ready(opening).err(), Some(SessionError::PublicationEnded));
+    assert_eq!(ready(sending), Err(SessionError::PublicationEnded));
+    assert_eq!(p.b.h.end(), None);
+
+    let other_alias = other.alias().unwrap().get();
+    let mut live = Box::pin(other.send_datagram(packet(other_alias)));
+    assert!(once(&mut live).is_pending());
+    p.pump();
+    ready(live).unwrap();
+    assert_eq!(
+        ready(p.a.h.receive_datagram()).unwrap(),
+        packet(other_alias)
+    );
+    let _third = p.subscribe(vec![]);
+
+    let mut opening = Box::pin(other.open_subgroup(header(other_alias)));
+    let mut sending = Box::pin(other.send_datagram(packet(other_alias)));
+    assert!(once(&mut opening).is_pending());
+    assert!(once(&mut sending).is_pending());
+    let h = p.b.h.clone();
+    let mut closing = Box::pin(h.close(SessionCode::NO_ERROR, Bytes::new()));
+    assert!(once(&mut closing).is_pending());
+    p.pump();
+    ready(closing).unwrap();
+    assert_eq!(ready(opening).err(), Some(SessionError::Closed));
+    assert_eq!(ready(sending), Err(SessionError::Closed));
+    assert_eq!(
+        ready(h.subscribe(track(), vec![])).err(),
+        Some(SessionError::Closed)
+    );
+}
+
+#[test]
+fn dropping_driver_never_completes_a_transport_close() {
+    use mystia_transport::CloseState;
+    for (submitted, expected) in [
+        (false, CloseState::Open),
+        (true, CloseState::Open),
+        (true, CloseState::Closing),
+        (true, CloseState::Written),
+    ] {
+        let mut p = Pair::new(
+            mem::Config {
+                manual_close: true,
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let h = p.a.h.clone();
+        let mut closing = Box::pin(h.close(SessionCode::UNAUTHORIZED, b(b"bye")));
+        let wake = Arc::new(Flag::default());
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        if submitted {
+            assert!(closing.as_mut().poll(&mut cx).is_pending());
+        }
+        if expected != CloseState::Open {
+            p.pump();
+            assert_eq!(p.a.io.close_state(), CloseState::Closing);
+        }
+        if expected == CloseState::Written {
+            p.a.io.advance_close();
+            p.pump();
+        }
+        if submitted {
+            assert!(closing.as_mut().poll(&mut cx).is_pending());
+            wake.0.store(0, Ordering::SeqCst);
+        }
+        assert_eq!(p.a.io.close_state(), expected);
+        drop(p.a.d);
+        assert_eq!(wake.0.load(Ordering::SeqCst), usize::from(submitted));
+        assert_eq!(ready(closing), Err(SessionError::DriverDropped));
+        assert_eq!(
+            ready(h.close(SessionCode::NO_ERROR, Bytes::new())),
+            Err(SessionError::DriverDropped)
+        );
+        assert_eq!(h.end(), submitted.then_some(SessionCode::UNAUTHORIZED));
+        assert_eq!(p.a.io.close_state(), expected);
+        assert!(once(p.a.io.ended()).is_pending());
+        assert!(once(p.b.io.ended()).is_pending());
+    }
+}
+
+#[test]
+fn cancelling_a_single_poll_write_keeps_the_sink_usable() {
+    let mut p = Pair::new(
+        mem::Config {
+            window: 8,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let (_sub, tx) = p.subscribe(vec![]);
+    let mut writer = open(&tx);
+    p.pump();
+    let mut sink = ready(writer.begin(head(1, 9))).unwrap();
+    p.pump();
+    let mut reader = ready(p.a.h.accept_subgroup()).unwrap();
+    let mut payload = ready(reader.next()).unwrap().unwrap();
+    ready(sink.write(b(b"abcdefgh"))).unwrap();
+    let mut last = b(b"i");
+    {
+        let mut write = pin!(std::future::poll_fn(|cx| Pin::new(&mut sink).poll_write(
+            cx,
+            &mut last,
+            &()
+        )));
+        assert!(once(&mut write).is_pending());
+    }
+    assert_eq!(last, b(b"i"));
+    assert_eq!(
+        ready(payload.read_chunk(NonZeroUsize::MIN)).unwrap(),
+        Some(b(b"a"))
+    );
+    ready(sink.write(last)).unwrap();
+    drop(sink);
+    writer.finish().unwrap();
+    assert_eq!(ready(payload.collect(8)).unwrap(), b(b"bcdefghi"));
+    assert!(ready(reader.next()).unwrap().is_none());
+    assert_eq!(writer.finish(), Err(SessionError::WriterEnded));
+}
+
+#[test]
+fn abandoned_payload_resets_and_releases_credit_while_writer_is_alive() {
+    for use_object in [false, true] {
+        let mut p = Pair::new(
+            mem::Config {
+                window: 8,
+                unidirectional: 2,
+                ..Default::default()
+            },
+            Config {
+                streams: 1,
+                ..Default::default()
+            },
+        );
+        let (_sub, tx) = p.subscribe(vec![]);
+        let mut writer = open(&tx);
+        p.pump();
+        let mut reader = ready(p.a.h.accept_subgroup()).unwrap();
+        let wake = Arc::new(Flag::default());
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        let object = head(1, 32);
+        let mut payload = if use_object {
+            let mut send = Box::pin(writer.object(object.clone(), Bytes::from(vec![7; 32])));
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            let payload = ready(reader.next()).unwrap().unwrap();
+            drop(send);
+            payload
+        } else {
+            let mut sink = ready(writer.begin(object.clone())).unwrap();
+            let payload = ready(reader.next()).unwrap().unwrap();
+            ready(sink.write(b(b"abcdefgh"))).unwrap();
+            assert!(
+                Pin::new(&mut sink)
+                    .poll_write(&mut cx, &mut b(b"i"), &())
+                    .is_pending()
+            );
+            drop(sink);
+            payload
+        };
+        assert_eq!(payload.head, object);
+        assert_eq!(Arc::strong_count(&wake), 2);
+        let reset = SessionError::Stream {
+            code: StreamCode::CANCELLED,
+        };
+        assert_eq!(
+            ready(payload.read_chunk(NonZeroUsize::MIN)),
+            Err(reset.clone())
+        );
+        assert_eq!(p.b.io.outstanding(StreamDirection::Unidirectional), 1);
+        assert_eq!(writer.finish(), Err(reset.clone()));
+        assert_eq!(ready(writer.begin(head(2, 0))).err(), Some(reset.clone()));
+        assert_eq!(ready(writer.object(head(2, 0), Bytes::new())), Err(reset));
+        let mut next = header(tx.alias().unwrap().get());
+        next.group_id += 1;
+        next.priority = Some(255);
+        let _replacement = ready(tx.open_subgroup(next)).unwrap();
+        assert_eq!(p.b.h.end(), None);
+    }
 }

@@ -82,30 +82,35 @@ const AUTHORITY: u64 = 5;
 const MAX_FILTER_RANGES: u64 = 6;
 const MAX_UPDATES: u64 = 8;
 const CONTROL_LIMIT: u64 = 9;
-fn options(opts: &[KeyValue], server: bool, web: bool) -> core::result::Result<(), Code> {
+fn options(opts: &[KeyValue], server: bool, web: bool) -> core::result::Result<(), SetupError> {
     let mut seen = alloc::collections::BTreeSet::new();
     for item in opts {
         if let KeyValue::Bytes(b) = item {
             match item.key() {
-                AUTH_TOKEN => {
-                    token(b.value(), true, server)?;
-                    if let Token::UseValue { kind, value } | Token::Register { kind, value, .. } =
-                        Token::decode(b.value().clone()).map_err(violation)?
-                        && !seen.insert((kind, value))
-                    {
-                        return Err(Code::MALFORMED_AUTH_TOKEN);
+                AUTH_TOKEN => match Token::decode(b.value().clone())? {
+                    Token::Delete(alias) | Token::UseAlias(alias) => {
+                        return Err(if server {
+                            SetupError::ClientAlias { alias }
+                        } else {
+                            SetupError::UnknownAlias { alias }
+                        });
                     }
-                }
-                PATH if !server || web => return Err(Code::INVALID_PATH),
-                AUTHORITY if !server || web => return Err(Code::INVALID_AUTHORITY),
+                    Token::UseValue { kind, value } | Token::Register { kind, value, .. } => {
+                        if !seen.insert((kind, value)) {
+                            return Err(SetupError::DuplicateToken);
+                        }
+                    }
+                },
+                PATH if !server || web => return Err(SetupError::PathForbidden),
+                AUTHORITY if !server || web => return Err(SetupError::AuthorityForbidden),
                 PATH | AUTHORITY => {
                     let raw = b.value();
                     let path = item.key() == PATH;
                     if !uri_component(raw, path) {
                         return Err(if path {
-                            Code::MALFORMED_PATH
+                            SetupError::MalformedPath
                         } else {
-                            Code::MALFORMED_AUTHORITY
+                            SetupError::MalformedAuthority
                         });
                     }
                 }
@@ -114,15 +119,6 @@ fn options(opts: &[KeyValue], server: bool, web: bool) -> core::result::Result<(
         }
     }
     Ok(())
-}
-pub(super) fn token(b: &Bytes, setup: bool, server: bool) -> core::result::Result<(), Code> {
-    match Token::decode(b.clone()).map_err(violation)? {
-        Token::Register { .. } if !setup => Err(Code::AUTH_TOKEN_CACHE_OVERFLOW),
-        Token::Delete(_) | Token::UseAlias(_) if setup && server => Err(Code::ROLE_VIOLATION),
-        Token::Delete(_) | Token::UseAlias(_) => Err(Code::UNKNOWN_AUTH_TOKEN_ALIAS),
-        // SETUP registration over the zero budget has USE_VALUE semantics.
-        _ => Ok(()),
-    }
 }
 pub(super) fn setup_bytes(cfg: &Config) -> Result<Bytes> {
     let mut opts = cfg.options.clone();
@@ -135,7 +131,7 @@ pub(super) fn setup_bytes(cfg: &Config) -> Result<Bytes> {
         return Err(SessionError::ManagedOption { key: v.key() });
     }
     options(&opts, cfg.role == Role::Client, cfg.web_transport)
-        .map_err(|code| SessionError::Protocol { code })?;
+        .map_err(|source| SessionError::LocalSetup { source })?;
     opts.extend([
         integer(MAX_TOKEN_CACHE, 0),
         integer(MAX_FILTER_RANGES, 0),
@@ -388,9 +384,12 @@ impl<T: Transport, C: Clock> Control<T, C> {
             write: at,
         }
     }
-    pub fn attach(&mut self, rx: impl FnOnce() -> T::Receive) -> core::result::Result<(), Code> {
+    pub fn attach(
+        &mut self,
+        rx: impl FnOnce() -> T::Receive,
+    ) -> core::result::Result<(), CloseCause> {
         if self.rx.is_some() {
-            return Err(Code::PROTOCOL_VIOLATION);
+            return Err(ProtocolError::DuplicateControl.into());
         }
         self.rx = Some(rx());
         Ok(())
@@ -400,7 +399,7 @@ impl<T: Transport, C: Clock> Control<T, C> {
         h: &SessionHandle<T, C, Z>,
         cx: &mut Context<'_>,
         next: &mut Option<C::Instant>,
-    ) -> core::result::Result<(), Code> {
+    ) -> core::result::Result<(), CloseCause> {
         let (timeout, limit, first) = h
             .shared
             .with(|s| (s.cfg.message_timeout, s.cfg.message_size, s.setup.is_none()));
@@ -450,7 +449,9 @@ impl<T: Transport, C: Clock> Control<T, C> {
                     cx,
                     |source| {
                         h.report(TransportError::Setup(source));
-                        SessionError::Closed
+                        SessionError::Stream {
+                            code: StreamCode::CANCELLED,
+                        }
                     },
                     |mut b| {
                         let length = decode_prefix(&mut b)?;
@@ -474,14 +475,15 @@ impl<T: Transport, C: Clock> Control<T, C> {
                         self.read = h.after(timeout)
                     }
                 }
-                Poll::Ready(Err(SessionError::Wire { source })) => return Err(violation(source)),
+                Poll::Ready(Err(SessionError::Wire { source })) => return Err(source.into()),
                 Poll::Ready(Ok(Some(d))) => {
                     self.read = None;
                     h.change(|s, e| {
                         match d.message {
                             Message::Setup { options: opts } if first => {
-                                options(&opts, s.cfg.role == Role::Server, s.cfg.web_transport)?;
-                                s.peer_limit = message::control_limit(&opts).map_err(violation)?;
+                                options(&opts, s.cfg.role == Role::Server, s.cfg.web_transport)
+                                    .map_err(|source| ProtocolError::Setup { source })?;
+                                s.peer_limit = message::control_limit(&opts)?;
                                 for v in &opts {
                                     if let KeyValue::Integer(_, n) = v {
                                         match v.key() {
@@ -498,24 +500,24 @@ impl<T: Transport, C: Clock> Control<T, C> {
                             }
                             Message::Goaway { ref uri, .. } if !first && s.goaway.is_none() => {
                                 if s.cfg.role == Role::Server && !uri.is_empty() {
-                                    return Err(Code::ROLE_VIOLATION);
+                                    return Err(ProtocolError::ClientGoawayUri.into());
                                 }
                                 s.goaway = Some(d.message);
                                 s.wait.signal(Interest::Goaway, e);
                                 s.wait.signal(Interest::Opening, e)
                             }
-                            _ => return Err(Code::UNEXPECTED_MESSAGE),
+                            _ => return Err(ProtocolError::UnexpectedMessage.into()),
                         }
-                        Ok(())
+                        Ok::<_, CloseCause>(())
                     })?;
                     cx.waker().wake_by_ref()
                 }
-                _ => return Err(Code::CLOSED_CONTROL_STREAM),
+                _ => return Err(Code::CLOSED_CONTROL_STREAM.into()),
             }
         }
         let now = h.clock.now();
         if due(self.read, now, next) || due(self.write, now, next) {
-            return Err(Code::CONTROL_MESSAGE_TIMEOUT);
+            return Err(Code::CONTROL_MESSAGE_TIMEOUT.into());
         }
         Ok(())
     }

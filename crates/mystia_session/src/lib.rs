@@ -159,7 +159,7 @@ use core::any::Any as DiagnosticBound;
 #[cfg(feature = "std")]
 use core::marker::Send as DiagnosticBound;
 mod error;
-pub use error::{FailureId, SessionError, StartError, TransportError};
+pub use error::{FailureId, ProtocolError, SessionError, SetupError, StartError, TransportError};
 /// Completion of a subgroup handed to the driver by finish().
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
@@ -233,6 +233,43 @@ impl TrackAlias {
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SlotId(u64);
+// A protocol violation survives until the transport boundary. Other close
+// decisions (application, timeout, transport) already have a signal.
+#[derive(Clone)]
+enum CloseCause {
+    Signal(Code),
+    Protocol(ProtocolError),
+}
+impl CloseCause {
+    fn code(&self) -> Code {
+        match self {
+            Self::Signal(code) => *code,
+            Self::Protocol(source) => source.code(),
+        }
+    }
+}
+impl From<Code> for CloseCause {
+    fn from(code: Code) -> Self {
+        Self::Signal(code)
+    }
+}
+impl From<ProtocolError> for CloseCause {
+    fn from(source: ProtocolError) -> Self {
+        Self::Protocol(source)
+    }
+}
+impl From<WireError> for CloseCause {
+    fn from(source: WireError) -> Self {
+        Self::Protocol(ProtocolError::Wire { source })
+    }
+}
+
+enum Completion {
+    TransportEnded,
+    CloseFailed(FailureId),
+    DriverDropped,
+}
+
 struct State<T: Transport, C: Clock, Z: Synchronization> {
     cfg: Config,
     driver_errors: VecDeque<TransportError<T>>,
@@ -257,10 +294,9 @@ struct State<T: Transport, C: Clock, Z: Synchronization> {
     incoming: VecDeque<RequestId>,
     opened: VecDeque<(RequestId, Both<T>)>,
     plane: Plane<T, C::Instant, Z>,
-    close: Option<(Code, Bytes)>,
+    close: Option<(CloseCause, Bytes)>,
     transport_closing: bool,
-    close_failed: Option<FailureId>,
-    ended: bool,
+    completion: Option<Completion>,
     driver: Option<Waker>,
     wait: wait::Waiters,
 }
@@ -365,8 +401,7 @@ impl Session {
             plane: Plane::default(),
             close: None,
             transport_closing: false,
-            close_failed: None,
-            ended: false,
+            completion: None,
             driver: None,
             wait: Default::default(),
         });
@@ -382,7 +417,7 @@ impl Session {
 }
 impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
     fn open(&self) -> Result<()> {
-        if self.transport_closing || self.ended || self.close.is_some() {
+        if self.transport_closing || self.completion.is_some() || self.close.is_some() {
             Err(SessionError::Closed)
         } else if !self.sent || self.setup.is_none() {
             Err(SessionError::NotReady)
@@ -393,9 +428,17 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
     fn kick(&mut self, e: &mut Effects<T, Z>) {
         e.wake(self.driver.take())
     }
-    fn fail(&mut self, code: Code, e: &mut Effects<T, Z>) {
-        if !self.ended && self.close.is_none() {
-            self.close = Some((code, Bytes::new()));
+    fn protocol_error(&self) -> Option<SessionError> {
+        match &self.close {
+            Some((CloseCause::Protocol(source), _)) => Some(SessionError::Protocol {
+                source: source.clone(),
+            }),
+            _ => None,
+        }
+    }
+    fn fail(&mut self, cause: impl Into<CloseCause>, e: &mut Effects<T, Z>) {
+        if self.completion.is_none() && self.close.is_none() {
+            self.close = Some((cause.into(), Bytes::new()));
             self.kick(e)
         }
     }
@@ -444,7 +487,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         } else {
             TransportError::Read(err)
         });
-        SessionError::Closed
+        SessionError::Stream {
+            code: StreamCode::CANCELLED,
+        }
     }
     fn read_failure(&self, err: <T::Receive as ReceiveStream>::ReadError) -> SessionError {
         match T::Receive::peer_reset_code(&err) {
@@ -557,11 +602,16 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         })
     }
     /// Local close decision or the peer application code once the driver ends.
+    /// A decision does not guarantee a successful write. If the driver was
+    /// dropped before any decision, this remains `None`. Use [`Self::close`]
+    /// for the completion result and any typed protocol violation.
     /// The driver returns the original transport end, including non-application failures.
     pub fn end(&self) -> Option<Code> {
-        self.shared.with(|s| s.close.as_ref().map(|v| v.0))
+        self.shared.with(|s| s.close.as_ref().map(|v| v.0.code()))
     }
-    /// Stop admission and wait until shutdown completes.
+    /// Stop admission and wait until shutdown completes. An earlier peer
+    /// violation returns its typed cause. Dropping the driver before transport
+    /// completion returns [`SessionError::DriverDropped`], even after a close write.
     pub async fn close(&self, code: Code, reason: Bytes) -> Result<()> {
         if u32::try_from(code.0).is_err() {
             return Err(SessionError::CloseCode { code });
@@ -581,13 +631,14 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         poll_fn(|cx| {
             let mut fresh = Some(cx.waker().clone());
             self.change(|s, e| {
-                if s.ended {
+                if let Some(completion) = &s.completion {
                     ticket.consumed = true;
-                    return Poll::Ready(match &s.close_failed {
-                        Some(failure) => Err(SessionError::CloseFailed {
+                    return Poll::Ready(match completion {
+                        Completion::CloseFailed(failure) => Err(SessionError::CloseFailed {
                             failure: failure.clone(),
                         }),
-                        None => Ok(()),
+                        Completion::DriverDropped => Err(SessionError::DriverDropped),
+                        Completion::TransportEnded => s.protocol_error().map_or(Ok(()), Err),
                     });
                 }
                 // Reserve the observation before committing shutdown. Dropping
@@ -595,7 +646,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
                 s.wait
                     .register(&mut ticket.id, Interest::End, &mut fresh, s.cfg.waiters, e)?;
                 if !s.transport_closing && s.close.is_none() {
-                    s.close = Some((code, reason.clone()));
+                    s.close = Some((code.into(), reason.clone()));
                     s.kick(e);
                 }
                 Poll::Pending
@@ -623,7 +674,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Drop for Poison<'_, T, C, Z> {
         if self.armed {
             self.h.change(|s, e| {
                 s.fail(Code::INTERNAL_ERROR, e);
-                s.ended = true;
+                s.completion.get_or_insert(Completion::DriverDropped);
                 s.shutdown(e);
             })
         }
@@ -650,13 +701,6 @@ fn deadline<C: Clock>(clock: &C, at: C::Instant, ms: u64) -> Option<C::Instant> 
         clock.checked_add(at, Duration::from_millis(ms))
     }
 }
-fn violation(err: WireError) -> Code {
-    match err.scope() {
-        ErrorScope::Session(code) => code,
-        _ => Code::MALFORMED_MESSAGE,
-    }
-}
-
 // Keep the original 64-bit observation in events and terminal handles.
 // An unmappable peer code cannot be echoed on a 32-bit transport.
 fn signal(code: StreamCode) -> u32 {

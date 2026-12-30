@@ -78,16 +78,16 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 && !r.local
                 && r.phase == Phase::Pending
                 && let Some(a) = r.alias
-                && let Err(code) = s.check_alias(a, &r.track)
+                && let Err(source) = s.check_alias(a, &r.track)
             {
-                s.fail(code, e);
-                return Err(SessionError::Protocol { code });
+                s.fail(source.clone(), e);
+                return Err(SessionError::Protocol { source });
             }
             let r = s
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::RequestEnded)?;
             let update = r.phase == Phase::Live
                 && matches!(
                     r.updates.front(),
@@ -170,7 +170,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::RequestEnded)?;
             let initial = r.phase == Phase::Pending && !r.local;
             if !(initial
                 || r.phase == Phase::Live
@@ -222,11 +222,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::RequestEnded)?;
             if !r.live() || r.peer_fin || !can_update(&r.initial, r.local, r.publisher) {
                 return Err(SessionError::UpdateDirection);
             }
-            r.check_update(&parameters, r.publisher)?;
+            for p in &parameters {
+                r.check_update_parameter(p, r.publisher)?;
+            }
             if r.out.len() >= s.cfg.events {
                 return Err(SessionError::CommandLimit);
             }
@@ -275,7 +277,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::RequestEnded)?;
             if !r.live() {
                 return Err(SessionError::PublicationEnded);
             }
@@ -321,7 +323,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::RequestEnded)?;
             if !r.publisher
                 || !(r.live() || r.local && r.phase == Phase::Pending)
                 || !r.updates.is_empty()

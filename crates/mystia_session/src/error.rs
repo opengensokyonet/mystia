@@ -80,6 +80,14 @@ pub enum SessionError {
     NotReady,
     /// Session admission has stopped.
     Closed,
+    /// The driver stopped before observing the end of the transport.
+    DriverDropped,
+    /// The request has already been retired.
+    RequestEnded,
+    /// The sending direction of this subgroup has ended.
+    WriterEnded,
+    /// The transport stopped accepting datagrams.
+    DatagramEnded,
     /// A monotone identifier space was exhausted.
     Exhausted,
     /// Invalid outbound wire value.
@@ -264,9 +272,16 @@ pub enum SessionError {
         size: usize,
     },
     /// A remote protocol violation ended the session.
+    #[snafu(display("peer protocol violation"))]
     Protocol {
-        /// MOQT close code.
-        code: Code,
+        /// Original violation, before projection to a close code.
+        source: ProtocolError,
+    },
+    /// The local SETUP options are invalid.
+    #[snafu(display("invalid local setup"))]
+    LocalSetup {
+        /// Failed option rule.
+        source: SetupError,
     },
     /// Explicit largest object predates a published object.
     StaleLargest {
@@ -383,4 +398,141 @@ fn last_failure_handle_releases_its_source() {
     assert!(other.take::<Arc<()>>(&Arc::new(())).is_none());
     drop(other);
     assert_eq!(Arc::strong_count(&probe), 1);
+}
+
+/// An option rejected while validating either endpoint's SETUP.
+#[derive(Debug, Clone, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum SetupError {
+    /// PATH is forbidden for this role or transport.
+    PathForbidden,
+    /// AUTHORITY is forbidden for this role or transport.
+    AuthorityForbidden,
+    /// Invalid URI path.
+    MalformedPath,
+    /// Invalid URI authority.
+    MalformedAuthority,
+    /// An authorization token could not be decoded.
+    #[snafu(context(false), display("invalid setup token"))]
+    Token {
+        /// Original encoding failure.
+        source: WireError,
+    },
+    /// Multiple options carry the same token.
+    DuplicateToken,
+    /// A client referred to an alias during SETUP.
+    ClientAlias {
+        /// Offending alias.
+        alias: u64,
+    },
+    /// A server referred to an unknown alias during SETUP.
+    UnknownAlias {
+        /// Offending alias.
+        alias: u64,
+    },
+}
+impl SetupError {
+    fn code(&self) -> Code {
+        match self {
+            Self::PathForbidden => Code::INVALID_PATH,
+            Self::AuthorityForbidden => Code::INVALID_AUTHORITY,
+            Self::MalformedPath => Code::MALFORMED_PATH,
+            Self::MalformedAuthority => Code::MALFORMED_AUTHORITY,
+            Self::Token { source } => wire_code(source),
+            Self::DuplicateToken => Code::MALFORMED_AUTH_TOKEN,
+            Self::ClientAlias { .. } => Code::ROLE_VIOLATION,
+            Self::UnknownAlias { .. } => Code::UNKNOWN_AUTH_TOKEN_ALIAS,
+        }
+    }
+}
+
+/// A peer violation. The close code is derived from the original cause.
+#[derive(Debug, Clone, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum ProtocolError {
+    /// Decoding or validating an inbound wire value failed.
+    #[snafu(display("invalid inbound wire value"))]
+    Wire {
+        /// Original failure including field identifiers.
+        source: WireError,
+    },
+    /// The peer supplied an invalid SETUP option.
+    #[snafu(display("invalid peer setup"))]
+    Setup {
+        /// Failed option rule.
+        source: SetupError,
+    },
+    /// A control stream was opened twice.
+    DuplicateControl,
+    /// A stream ended inside an object.
+    TruncatedObject,
+    /// A request stream ended inside a message.
+    TruncatedMessage,
+    /// A track alias was assigned to different tracks.
+    DuplicateTrackAlias {
+        /// Conflicting alias.
+        alias: TrackAlias,
+    },
+    /// The peer used an invalid request identifier.
+    InvalidRequestId {
+        /// Offending identifier.
+        id: RequestId,
+    },
+    /// An unexpected message arrived in this state.
+    UnexpectedMessage,
+    /// A client supplied a GOAWAY URI.
+    ClientGoawayUri,
+    /// A request initiator sent GOAWAY on its own stream.
+    InitiatorGoaway,
+    /// The subscriber sent a publication notification.
+    SubscriberNotification,
+    /// A notification violated the negotiated parameters.
+    InvalidNotification,
+    /// REQUEST_OK included unexpected properties.
+    ResponseProperties,
+    /// The peer used a rejection code invalid for the request.
+    InvalidRejection {
+        /// Offending rejection.
+        code: RequestCode,
+    },
+    /// PUBLISH_DONE failed to indicate an update failure.
+    UpdateStatus,
+    /// Too many unanswered updates.
+    TooManyUpdates,
+    /// Token registration exceeded the advertised zero budget.
+    TokenOverflow,
+    /// An authorization token referred to an unknown alias.
+    UnknownTokenAlias {
+        /// Offending alias.
+        alias: u64,
+    },
+}
+fn wire_code(source: &WireError) -> Code {
+    match source.scope() {
+        ErrorScope::Session(code) => code,
+        _ => Code::MALFORMED_MESSAGE,
+    }
+}
+impl ProtocolError {
+    /// The MOQT action for this violation.
+    pub fn code(&self) -> Code {
+        match self {
+            Self::Wire { source } => wire_code(source),
+            Self::Setup { source } => source.code(),
+            Self::DuplicateControl | Self::InitiatorGoaway | Self::UpdateStatus => {
+                Code::PROTOCOL_VIOLATION
+            }
+            Self::TruncatedObject => Code::TRUNCATED_OBJECT,
+            Self::TruncatedMessage => Code::MALFORMED_MESSAGE,
+            Self::DuplicateTrackAlias { .. } => Code::DUPLICATE_TRACK_ALIAS,
+            Self::InvalidRequestId { .. } => Code::INVALID_REQUEST_ID,
+            Self::UnexpectedMessage => Code::UNEXPECTED_MESSAGE,
+            Self::ClientGoawayUri | Self::SubscriberNotification => Code::ROLE_VIOLATION,
+            Self::InvalidNotification => Code::INVALID_PARAMETER,
+            Self::ResponseProperties | Self::InvalidRejection { .. } => Code::INVALID_FIELD,
+            Self::TooManyUpdates => Code::TOO_MANY_REQUEST_UPDATES,
+            Self::TokenOverflow => Code::AUTH_TOKEN_CACHE_OVERFLOW,
+            Self::UnknownTokenAlias { .. } => Code::UNKNOWN_AUTH_TOKEN_ALIAS,
+        }
+    }
 }

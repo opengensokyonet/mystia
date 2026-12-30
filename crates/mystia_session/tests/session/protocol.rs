@@ -509,7 +509,7 @@ fn malformed_track_is_local_but_half_payload_fin_is_fatal() {
             assert_eq!(
                 ready(object.collect(2)),
                 Err(SessionError::Protocol {
-                    code: SessionCode::TRUNCATED_OBJECT
+                    source: ProtocolError::TruncatedObject
                 })
             );
             r.end.pump();
@@ -655,3 +655,85 @@ mod admission;
 mod drain;
 #[path = "protocol/order.rs"]
 mod order;
+
+#[test]
+fn local_and_remote_setup_use_distinct_error_domains() {
+    let options = vec![KeyValue::bytes(1.try_into().unwrap(), b(b"/bad%zz")).unwrap()];
+    let transport = mem::pair(Default::default());
+    assert!(matches!(
+        Session::new(
+            transport.first.clone(),
+            Clock::default(),
+            Config {
+                options: options.clone(),
+                ..Default::default()
+            }
+        ),
+        Err(StartError::Setup {
+            source: SessionError::LocalSetup {
+                source: SetupError::MalformedPath
+            }
+        })
+    ));
+    assert_eq!(
+        transport.first.close_state(),
+        mystia_transport::CloseState::Open
+    );
+    let r = raw(Default::default(), options);
+    assert_eq!(r.end.h.end(), Some(SessionCode::MALFORMED_PATH));
+    assert_eq!(
+        ready(r.end.h.peer_setup()),
+        Err(SessionError::Protocol {
+            source: ProtocolError::Setup {
+                source: SetupError::MalformedPath
+            }
+        })
+    );
+}
+
+#[test]
+fn same_close_code_preserves_each_wire_cause_and_parameter_id() {
+    use mystia_wire::WireError;
+    use std::error::Error;
+    for (bytes, expected) in [
+        (&[2, 3, 2, 1, 7][..], WireError::UnknownParameter { id: 7 }),
+        (
+            &[2, 6, 2, 2, 2, 1, 0, 1],
+            WireError::DuplicateParameter { id: 2 },
+        ),
+        (&[2, 4, 2, 1, 17, 3], WireError::InvalidParameter { id: 17 }),
+    ] {
+        let mut r = raw(Default::default(), vec![]);
+        let (mut s, _req) = r.established();
+        let h = r.end.h.clone();
+        let mut waiting = Box::pin(h.accept_request());
+        assert!(once(&mut waiting).is_pending());
+        write(&mut s.send, bytes);
+        r.end.pump();
+        let err = ready(waiting).err().unwrap();
+        assert_eq!(
+            err.source()
+                .unwrap()
+                .source()
+                .unwrap()
+                .downcast_ref::<WireError>(),
+            Some(&expected)
+        );
+        assert_eq!(
+            err,
+            SessionError::Protocol {
+                source: ProtocolError::Wire { source: expected }
+            }
+        );
+        assert_eq!(h.end(), Some(SessionCode::INVALID_PARAMETER));
+        assert_eq!(
+            ready(h.close(SessionCode::NO_ERROR, Bytes::new())),
+            Err(err)
+        );
+        assert!(
+            matches!(ready(r.peer.ended()), mystia_transport::SessionEnd::Peer {
+            signal: Observation::Application(code), ..
+        } if code == SessionCode::INVALID_PARAMETER.0)
+        );
+    }
+}

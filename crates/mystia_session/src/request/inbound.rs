@@ -44,20 +44,22 @@ pub(super) fn fields(m: &Message) -> (u64, &[Bytes], &[Parameter]) {
         _ => unreachable!("checked first message"),
     }
 }
-fn validate(p: &[Parameter]) -> core::result::Result<Option<RequestCode>, Code> {
+fn validate(p: &[Parameter]) -> core::result::Result<Option<RequestCode>, CloseCause> {
     let mut reject = None;
     let mut seen = alloc::collections::BTreeSet::new();
     for v in p {
         match v {
-            P::AuthorizationToken(b) => {
-                token(b, false, false)?;
-                if let Token::UseValue { kind, value } =
-                    Token::decode(b.clone()).map_err(violation)?
-                    && !seen.insert((kind, value))
-                {
-                    reject = Some(RequestCode::MALFORMED_AUTH_TOKEN)
+            P::AuthorizationToken(b) => match Token::decode(b.clone())? {
+                Token::Register { .. } => return Err(ProtocolError::TokenOverflow.into()),
+                Token::Delete(alias) | Token::UseAlias(alias) => {
+                    return Err(ProtocolError::UnknownTokenAlias { alias }.into());
                 }
-            }
+                Token::UseValue { kind, value } => {
+                    if !seen.insert((kind, value)) {
+                        reject = Some(RequestCode::MALFORMED_AUTH_TOKEN)
+                    }
+                }
+            },
             // Our SETUP advertises zero ranges. Even clearing a filter
             // requires a nonzero allowance (section 3.3.2).
             P::SubgroupFilter(_)
@@ -86,11 +88,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         }
         self.refilter(id, e);
     }
-    pub(super) fn check_id(&mut self, id: u64) -> core::result::Result<(), Code> {
+    pub(super) fn check_id(&mut self, id: u64) -> core::result::Result<(), CloseCause> {
         if id % 2 == u64::from(self.cfg.role == Role::Server)
             || self.records.contains_key(&RequestId(id))
         {
-            return Err(Code::INVALID_REQUEST_ID);
+            return Err(ProtocolError::InvalidRequestId { id: RequestId(id) }.into());
         }
         // In-order traffic occupies just one interval. Bound disjoint
         // islands caused by cross-stream reordering and cancelled requests.
@@ -100,7 +102,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         let mut last = n;
         if let Some((&start, &end)) = self.peer_ids.range(..=n).next_back() {
             if n <= end {
-                return Err(Code::INVALID_REQUEST_ID);
+                return Err(ProtocolError::InvalidRequestId { id: RequestId(id) }.into());
             }
             if n - end == 1 {
                 first = start
@@ -111,7 +113,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         }
         self.peer_ids.insert(first, last);
         if self.peer_ids.len() > self.cfg.requests {
-            return Err(Code::INVALID_REQUEST_ID);
+            return Err(ProtocolError::InvalidRequestId { id: RequestId(id) }.into());
         }
         Ok(())
     }
@@ -119,13 +121,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         &self,
         alias: TrackAlias,
         track: &Option<Track>,
-    ) -> core::result::Result<(), Code> {
+    ) -> core::result::Result<(), ProtocolError> {
         if self
             .records
             .values()
             .any(|r| r.receiving() && r.alias == Some(alias) && &r.track != track)
         {
-            return Err(Code::DUPLICATE_TRACK_ALIAS);
+            return Err(ProtocolError::DuplicateTrackAlias { alias });
         }
         Ok(())
     }
@@ -133,9 +135,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         &mut self,
         m: &Message,
         e: &mut Effects<T, Z>,
-    ) -> core::result::Result<Option<RequestCode>, Code> {
+    ) -> core::result::Result<Option<RequestCode>, CloseCause> {
         if !m.kind().starts_request() {
-            return Err(Code::UNEXPECTED_MESSAGE);
+            return Err(ProtocolError::UnexpectedMessage.into());
         }
         let (id, _, p) = fields(m);
         self.check_id(id)?;
@@ -154,7 +156,10 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                         .is_some_and(|t| t.name != *name || t.namespace != *namespace)
             })
         {
-            return Err(Code::DUPLICATE_TRACK_ALIAS);
+            return Err(ProtocolError::DuplicateTrackAlias {
+                alias: TrackAlias(*alias),
+            }
+            .into());
         }
         if let Message::Publish {
             namespace,
@@ -177,7 +182,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         &mut self,
         d: DecodedMessage,
         e: &mut Effects<T, Z>,
-    ) -> core::result::Result<RequestId, Code> {
+    ) -> core::result::Result<RequestId, CloseCause> {
         let m = d.message;
         let mut error = self.validate_start(&m, e)?;
         let (id, ns, parameters) = fields(&m);
@@ -231,11 +236,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         late: Option<Drain<C::Instant>>,
         fin_sent: bool,
         e: &mut Effects<T, Z>,
-    ) -> core::result::Result<(), Code> {
+    ) -> core::result::Result<(), CloseCause> {
         let m = d.message;
         let r = &self.records[&id];
         if r.late() {
-            return Err(Code::UNEXPECTED_MESSAGE);
+            return Err(ProtocolError::UnexpectedMessage.into());
         }
         // A read can reenter cancel() from Pending or Live. Authorization
         // still distinguishes those phases for validating the consumed frame.
@@ -248,7 +253,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             if !(live || r.draining())
                 || !can_update(&r.initial, !r.local, !r.publisher && r.track.is_some())
             {
-                return Err(Code::UNEXPECTED_MESSAGE);
+                return Err(ProtocolError::UnexpectedMessage.into());
             }
             self.check_id(*request_id)?
         }
@@ -266,13 +271,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         match &m {
             Message::Goaway { uri, .. } => {
                 if !r.local {
-                    return Err(Code::PROTOCOL_VIOLATION);
+                    return Err(ProtocolError::InitiatorGoaway.into());
                 }
                 if !live || r.remote_goaway {
-                    return Err(Code::UNEXPECTED_MESSAGE);
+                    return Err(ProtocolError::UnexpectedMessage.into());
                 }
                 if !uri.is_empty() && self.cfg.role == Role::Server {
-                    return Err(Code::ROLE_VIOLATION);
+                    return Err(ProtocolError::ClientGoawayUri.into());
                 }
                 if cancelled {
                     return Ok(());
@@ -315,14 +320,14 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 parameters,
             } if initial && (r.namespace() || r.publisher) || !r.sent.is_empty() => {
                 if !matches!(properties,Ok(p) if p.entries().is_empty()) {
-                    return Err(Code::INVALID_FIELD);
+                    return Err(ProtocolError::ResponseProperties.into());
                 }
                 if initial
-                    && parameters
+                    && let Some(p) = parameters
                         .iter()
-                        .any(|p| !matches!(p, Parameter::Expires(_)))
+                        .find(|p| !matches!(p, Parameter::Expires(_)))
                 {
-                    return Err(Code::INVALID_PARAMETER);
+                    return Err(WireError::InvalidParameter { id: p.id() }.into());
                 }
                 if cancelled {
                     self.peer
@@ -342,7 +347,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             }
             Message::RequestError { code, .. } if initial || !r.sent.is_empty() => {
                 if !valid_error(&r.initial, initial, *code, !r.publisher) {
-                    return Err(Code::INVALID_FIELD);
+                    return Err(ProtocolError::InvalidRejection { code: *code }.into());
                 }
                 if initial {
                     self.peer.tokens.response(id);
@@ -350,10 +355,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 } else {
                     r.settle_reply(false, &mut self.peer.tokens, &mut e.parameters);
                 }
-                if let Some(redirect) = m.redirect().map_err(violation)? {
-                    redirect
-                        .validate(r.initial.kind(), self.cfg.role == Role::Server)
-                        .map_err(violation)?
+                if let Some(redirect) = m.redirect()? {
+                    redirect.validate(r.initial.kind(), self.cfg.role == Role::Server)?
                 }
                 if cancelled {
                     return Ok(());
@@ -388,10 +391,15 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 parameters,
             } => {
                 if r.last_peer.is_some_and(|n| n.0 >= *request_id) {
-                    return Err(Code::INVALID_REQUEST_ID);
+                    return Err(ProtocolError::InvalidRequestId {
+                        id: RequestId(*request_id),
+                    }
+                    .into());
                 }
-                r.check_update(parameters, !r.publisher && r.track.is_some())
-                    .map_err(|_| Code::INVALID_PARAMETER)?;
+                for p in parameters {
+                    r.check_update_parameter(p, !r.publisher && r.track.is_some())
+                        .map_err(|_| WireError::InvalidParameter { id: p.id() })?;
+                }
                 let reject =
                     validate(parameters)?.or(d.request_error.map(|_| RequestCode::INVALID_FILTER));
                 if !cancelled {
@@ -403,7 +411,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                     return Ok(());
                 }
                 if r.updates.len() >= self.cfg.updates {
-                    return Err(Code::TOO_MANY_REQUEST_UPDATES);
+                    return Err(ProtocolError::TooManyUpdates.into());
                 }
                 if cancelled {
                     return Ok(());
@@ -426,13 +434,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             }
             Message::PublishStateNotify { parameters } if !r.namespace() => {
                 if r.publisher {
-                    return Err(Code::ROLE_VIOLATION);
+                    return Err(ProtocolError::SubscriberNotification.into());
                 }
                 if !live {
-                    return Err(Code::UNEXPECTED_MESSAGE);
+                    return Err(ProtocolError::UnexpectedMessage.into());
                 }
                 if !r.notify_allowed(Notification::Receive, Proposer::Subscriber, parameters) {
-                    return Err(Code::INVALID_PARAMETER);
+                    return Err(ProtocolError::InvalidNotification.into());
                 }
                 if cancelled {
                     return Ok(());
@@ -445,7 +453,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                     && (live || r.phase == Phase::UpdateFailed || !r.local && pending) =>
             {
                 if r.phase == Phase::UpdateFailed && *status != PublishDoneCode::UPDATE_FAILED {
-                    return Err(Code::PROTOCOL_VIOLATION);
+                    return Err(ProtocolError::UpdateStatus.into());
                 }
                 if cancelled {
                     return Ok(());
@@ -453,7 +461,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                 r.withdraw_queued(&mut self.peer.tokens, &mut e.commands);
                 r.publication = Publication::Received(late.ok_or(Code::INTERNAL_ERROR)?);
             }
-            _ => return Err(Code::UNEXPECTED_MESSAGE),
+            _ => return Err(ProtocolError::UnexpectedMessage.into()),
         }
         if let Some(p) = accepted {
             self.apply_update(id, &p, e);

@@ -263,16 +263,16 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
                     &mut deadlines[3],
                 )?;
             }
-            Ok::<(), Code>(())
+            Ok::<(), CloseCause>(())
         })();
-        if let Err(code) = result {
+        if let Err(cause) = result {
             h.change(|s, e| {
-                s.fail(code, e);
+                s.fail(cause, e);
                 s.shutdown(e)
             });
             guard.disarm();
             poison.disarm();
-            return Err(code);
+            return Ok(());
         }
         d.operate(&root, |mut v| {
             macro_rules! arm {
@@ -320,11 +320,10 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
         }
         Ok(())
     }
-    fn shutdown(&mut self, ended: bool) {
+    fn shutdown(&mut self, mut completion: Option<Completion>) {
         self.h.change(|s, e| {
-            s.ended |= ended;
-            if ended && s.close.is_none() {
-                s.close = Some((Code::NO_ERROR, Bytes::new()))
+            if s.completion.is_none() {
+                s.completion = completion.take();
             }
             s.shutdown(e);
         });
@@ -353,7 +352,7 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> Drop for PollGuard<'_
     fn drop(&mut self) {
         if self.armed {
             self.driver.h.change(|s, e| s.fail(Code::INTERNAL_ERROR, e));
-            self.driver.shutdown(true)
+            self.driver.shutdown(Some(Completion::DriverDropped))
         }
     }
 }
@@ -366,8 +365,7 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
             if let Err(err) = result {
                 let source = Arc::new(err);
                 let failure = self.h.bind(TransportError::Close(source.clone()));
-                self.h.shared.with(|s| s.close_failed = Some(failure));
-                self.shutdown(true);
+                self.shutdown(Some(Completion::CloseFailed(failure)));
                 return Poll::Ready(SessionEnd::Failed(source));
             }
         }
@@ -379,8 +377,8 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
             d.host = Some(cx.waker().clone());
             d.ready.fetch_or(ALL, Ordering::Release);
         }
-        if d.h.shared.with(|s| s.ended) {
-            d.shutdown(true);
+        if d.h.shared.with(|s| s.completion.is_some()) {
+            d.shutdown(None);
             return Poll::Ready(SessionEnd::Local);
         }
         let closing_started = d.close.is_some();
@@ -388,16 +386,18 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
             return Poll::Ready(end);
         }
         if let Poll::Ready(end) = d.end.as_mut().poll(cx) {
-            let cause = match &end {
+            let cause: (CloseCause, Bytes) = match &end {
                 SessionEnd::Peer {
                     signal: mystia_transport::Observation::Application(c),
                     reason,
-                } => (Code(*c), reason.clone()),
-                SessionEnd::Local => (Code::NO_ERROR, Bytes::new()),
-                _ => (Code::INTERNAL_ERROR, Bytes::new()),
+                } => (Code(*c).into(), reason.clone()),
+                SessionEnd::Local => (Code::NO_ERROR.into(), Bytes::new()),
+                _ => (Code::INTERNAL_ERROR.into(), Bytes::new()),
             };
             let old = d.h.shared.with(|s| {
-                if matches!(end, SessionEnd::Peer { .. }) {
+                if matches!(end, SessionEnd::Peer { .. })
+                    && !matches!(s.close, Some((CloseCause::Protocol(_), _)))
+                {
                     s.close.replace(cause.clone())
                 } else {
                     s.close.get_or_insert_with(|| cause.clone());
@@ -405,7 +405,7 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
                 }
             });
             drop(old);
-            d.shutdown(true);
+            d.shutdown(Some(Completion::TransportEnded));
             use mystia_transport::Observation;
             return Poll::Ready(match end {
                 SessionEnd::Local => SessionEnd::Local,
@@ -427,7 +427,7 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
         // interval stream failures are consequences of transport shutdown.
         if d.tree.is_some() && d.h.io.close_state() != mystia_transport::CloseState::Open {
             d.h.shared.with(|s| s.transport_closing = true);
-            d.shutdown(false);
+            d.shutdown(None);
         }
         if d.tree.is_some() {
             let mut w = Some(route(cx, &d.ready, ALL));
@@ -439,9 +439,9 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
             if run && let Err(code) = d.step(cx) {
                 d.h.change(|s, e| s.fail(code, e))
             }
-            if let Some((code, reason)) = d.h.shared.with(|s| s.close.clone()) {
-                d.shutdown(false);
-                d.close = Some(Box::pin(closing(d.h.io.clone(), code, reason)));
+            if let Some((cause, reason)) = d.h.shared.with(|s| s.close.clone()) {
+                d.shutdown(None);
+                d.close = Some(Box::pin(closing(d.h.io.clone(), cause.code(), reason)));
             }
         }
         if !closing_started && d.close.is_some() {
@@ -452,7 +452,7 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
 }
 impl<T: Transport, C: Clock + 'static, Z: Synchronization> Drop for SessionDriver<T, C, Z> {
     fn drop(&mut self) {
-        self.shutdown(true)
+        self.shutdown(Some(Completion::DriverDropped))
     }
 }
 pub(super) fn due<I: Copy + Ord>(at: Option<I>, now: I, next: &mut Option<I>) -> bool {

@@ -409,35 +409,33 @@ impl<I, Z: Synchronization> Record<I, Z> {
     fn namespace(&self) -> bool {
         matches!(self.initial, Message::PublishNamespace { .. })
     }
-    fn check_update(&self, params: &[Parameter], from_publisher: bool) -> Result<()> {
+    fn check_update_parameter(&self, p: &Parameter, from_publisher: bool) -> Result<()> {
         use Parameter::*;
-        for p in params {
-            match p {
-                AuthorizationToken(_) => (),
-                _ if self.namespace() => return Err(SessionError::UpdateParameter { id: p.id() }),
-                ObjectDeliveryTimeout(_)
-                | SubgroupDeliveryTimeout(_)
-                | SubscriberPriority(_)
-                | LocationFilter(_)
-                | FillParameters(_) => (),
-                Paused(_)
-                | SubgroupFilter(_)
-                | ObjectIdFilter(_)
-                | PriorityFilter(_)
-                | ObjectPropertyFilter(_)
-                    if !from_publisher => {}
-                NewGroupRequest(_) if !from_publisher && self.dynamic => (),
-                NewGroupRequest(_) if !from_publisher => return Err(SessionError::StaticGroups),
-                Paused(_)
-                | NewGroupRequest(_)
-                | SubgroupFilter(_)
-                | ObjectIdFilter(_)
-                | PriorityFilter(_)
-                | ObjectPropertyFilter(_) => {
-                    return Err(SessionError::SubscriberOnly { id: p.id() });
-                }
-                _ => return Err(SessionError::UpdateParameter { id: p.id() }),
+        match p {
+            AuthorizationToken(_) => (),
+            _ if self.namespace() => return Err(SessionError::UpdateParameter { id: p.id() }),
+            ObjectDeliveryTimeout(_)
+            | SubgroupDeliveryTimeout(_)
+            | SubscriberPriority(_)
+            | LocationFilter(_)
+            | FillParameters(_) => (),
+            Paused(_)
+            | SubgroupFilter(_)
+            | ObjectIdFilter(_)
+            | PriorityFilter(_)
+            | ObjectPropertyFilter(_)
+                if !from_publisher => {}
+            NewGroupRequest(_) if !from_publisher && self.dynamic => (),
+            NewGroupRequest(_) if !from_publisher => return Err(SessionError::StaticGroups),
+            Paused(_)
+            | NewGroupRequest(_)
+            | SubgroupFilter(_)
+            | ObjectIdFilter(_)
+            | PriorityFilter(_)
+            | ObjectPropertyFilter(_) => {
+                return Err(SessionError::SubscriberOnly { id: p.id() });
             }
+            _ => return Err(SessionError::UpdateParameter { id: p.id() }),
         }
         Ok(())
     }

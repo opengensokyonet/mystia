@@ -82,7 +82,7 @@ impl<T: Transport, C: Clock> Requests<T, C> {
         cx: &mut Context<'_>,
         ns: &mut Namespaces<T, C>,
         next: &mut Option<C::Instant>,
-    ) -> core::result::Result<(), Code> {
+    ) -> core::result::Result<(), CloseCause> {
         let mut pending = h.shared.with(|s| core::mem::take(&mut s.opened));
         while let Some((id, b)) = pending.pop_front() {
             let target = if h.shared.with(|s| s.records[&id].namespace()) {
@@ -140,7 +140,7 @@ impl<T: Transport, C: Clock> Namespaces<T, C> {
         h: &SessionHandle<T, C, Z>,
         cx: &mut Context<'_>,
         next: &mut Option<C::Instant>,
-    ) -> core::result::Result<(), Code> {
+    ) -> core::result::Result<(), CloseCause> {
         drive(&mut self.0, h, cx, next)
     }
 }
@@ -154,7 +154,7 @@ fn drive<T: Transport, C: Clock, Z: Synchronization>(
     h: &SessionHandle<T, C, Z>,
     cx: &mut Context<'_>,
     next: &mut Option<C::Instant>,
-) -> core::result::Result<(), Code> {
+) -> core::result::Result<(), CloseCause> {
     let mut i = 0;
     while i < pipes.len() {
         let pipe = &mut pipes[i];
@@ -199,7 +199,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
     h: &SessionHandle<T, C, Z>,
     cx: &mut Context<'_>,
     next: &mut Option<C::Instant>,
-) -> core::result::Result<Action, Code> {
+) -> core::result::Result<Action, CloseCause> {
     let (limit, timeout) = h
         .shared
         .with(|s| (s.cfg.message_size, s.cfg.message_timeout));
@@ -293,7 +293,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                 p.eof = true;
                 p.read = None;
                 if p.input.started() {
-                    return Err(Code::MALFORMED_MESSAGE);
+                    return Err(ProtocolError::TruncatedMessage.into());
                 }
                 if p.id.is_none_or(|id| {
                     h.change(|s, e| {
@@ -317,7 +317,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                     return Ok(Action::Cancel(StreamCode::CANCELLED));
                 }
             }
-            Poll::Ready(Err(SessionError::Wire { source })) => return Err(violation(source)),
+            Poll::Ready(Err(SessionError::Wire { source })) => return Err(source.into()),
             Poll::Ready(Err(SessionError::Stream { code })) => return Ok(Action::Cancel(code)),
             Poll::Ready(Err(_)) => return Ok(Action::Cancel(StreamCode::CANCELLED)),
         }
@@ -339,7 +339,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
         }
     }
     if due(p.response, now, next) || due(p.read, now, next) {
-        return Err(Code::CONTROL_MESSAGE_TIMEOUT);
+        return Err(Code::CONTROL_MESSAGE_TIMEOUT.into());
     }
     let Some(id) = p.id else {
         return Ok(Action::Keep);
@@ -464,7 +464,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
             // only after an explicit reset proves this half is closed.
             if let Err(source) = p.tx.reset(c) {
                 h.reset_result(Err(source));
-                return Err(Code::INTERNAL_ERROR);
+                return Err(Code::INTERNAL_ERROR.into());
             }
             true
         }
@@ -537,7 +537,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
             cx.waker().wake_by_ref()
         }
     } else if due(p.write, now, next) {
-        return Err(Code::CONTROL_MESSAGE_TIMEOUT);
+        return Err(Code::CONTROL_MESSAGE_TIMEOUT.into());
     }
     if finished {
         let ms = h.shared.with(|s| s.cfg.drain_timeout);

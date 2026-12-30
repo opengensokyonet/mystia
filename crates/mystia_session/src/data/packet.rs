@@ -94,7 +94,8 @@ impl<T: Transport, I, Z: Synchronization> Plane<T, I, Z> {
 }
 impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     /// Submit an object. Dropping the future withdraws a queued packet.
-    /// Once a send poll begins its outcome is authoritative.
+    /// Once a send poll begins its outcome is authoritative. Revoking a queued
+    /// datagram ends only this publication ([`SessionError::PublicationEnded`]).
     pub fn send_datagram(&self, d: Datagram) -> impl Future<Output = Result<()>> {
         let started = self.h.clock.now();
         self.submit(d, started)
@@ -113,17 +114,18 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         let encoded = d.encode_with_property_size()?;
         let bytes = Bytes::from(encoded.value);
         let object = Object::packet(&d).unwrap();
-        let timeout = self
-            .h
-            .shared
-            .with(|s| {
-                let r = s.records.get(&self.id)?;
-                let mut limits = r.sender;
-                limits.properties(props);
-                let l = limits.combine(r.receiver);
-                Some(smaller(l.object, l.subgroup))
-            })
-            .ok_or(SessionError::Closed)?;
+        let timeout = self.h.shared.with(|s| {
+            s.open()?;
+            let r = s
+                .records
+                .get(&self.id)
+                .filter(|r| r.generation == self.generation)
+                .ok_or(SessionError::RequestEnded)?;
+            let mut limits = r.sender;
+            limits.properties(props);
+            let l = limits.combine(r.receiver);
+            Ok::<_, SessionError>(smaller(l.object, l.subgroup))
+        })?;
         let expiry = deadline(&self.h.clock, started, timeout);
         let result = Z::share(Receipt::Waiting);
         let mut ticket = wait::Ticket {
@@ -137,7 +139,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
             self.h.change(|s, e| {
                 if let Some(v) = result.with(|r| match r {
                     Receipt::Committed(v) => Some(v.clone()),
-                    Receipt::Cancelled => Some(Err(SessionError::Closed)),
+                    Receipt::Cancelled => Some(Err(SessionError::PublicationEnded)),
                     Receipt::Waiting | Receipt::Submitting => None,
                 }) {
                     ticket.consumed = true;
@@ -151,7 +153,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                         .records
                         .get(&self.id)
                         .filter(|r| r.generation == self.generation)
-                        .ok_or(SessionError::Closed)?;
+                        .ok_or(SessionError::RequestEnded)?;
                     if !r.publishing() {
                         return Poll::Ready(Err(SessionError::NotPublishing));
                     }
@@ -221,7 +223,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
         alias_now: C::Instant,
         alias_expiry: Option<C::Instant>,
         next: &mut Option<C::Instant>,
-    ) -> core::result::Result<(), Code> {
+    ) -> core::result::Result<(), CloseCause> {
         let now = h.clock.now();
         h.change(|s, e| {
             s.plane.packets.out.retain(|p| {
@@ -271,7 +273,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                 .ok_or(Code::INTERNAL_ERROR)?;
             cx.waker().wake_by_ref();
             let size = item.value.len();
-            let decoded = Datagram::decode_with_property_size(item.value).map_err(violation)?;
+            let decoded = Datagram::decode_with_property_size(item.value)?;
             let packet = decoded.value;
             if let Datagram::Object {
                 track_alias: alias,
@@ -392,7 +394,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                 match <T::Datagrams as Receiver>::Family::poll_send_item(pin!(tx), cx, &mut slot) {
                     Poll::Pending => None,
                     Poll::Ready(Ok(Some(_))) => Some(Ok(())),
-                    Poll::Ready(Ok(None)) => Some(Err(SessionError::Closed)),
+                    Poll::Ready(Ok(None)) => Some(Err(SessionError::DatagramEnded)),
                     Poll::Ready(Err(source)) => {
                         let kind = T::classify_datagram_error(&source);
                         let failure = h.bind(TransportError::Datagram(source));
@@ -422,9 +424,11 @@ impl<T: Transport, C: Clock> Data<T, C> {
                 }
                 let p = s.plane.packets.out.pop_front().unwrap();
                 p.result.with(|r| {
-                    *r = outcome
-                        .take()
-                        .map_or(Receipt::Cancelled, Receipt::Committed)
+                    *r = match outcome.take() {
+                        Some(v) => Receipt::Committed(v),
+                        None if p.phase == SendPhase::Cancelled => Receipt::Cancelled,
+                        None => Receipt::Committed(Err(SessionError::Closed)),
+                    }
                 });
                 retired = Some(p.result);
                 s.wait.signal(Interest::Send(id), e);

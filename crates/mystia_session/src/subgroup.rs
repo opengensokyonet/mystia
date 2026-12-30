@@ -80,7 +80,11 @@ fn reset_code<Z: Synchronization>(t: &Terminal<Z>) -> u32 {
     }
 }
 fn ended<Z: Synchronization>(t: &Terminal<Z>) -> SessionError {
-    t.0.with(|err| err.clone().unwrap_or(SessionError::Closed))
+    t.0.with(|err| {
+        err.clone().unwrap_or(SessionError::Stream {
+            code: StreamCode::CANCELLED,
+        })
+    })
 }
 
 /// One physical incoming subgroup with a snapshot of its subscription context.
@@ -224,9 +228,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         }
         v
     }
-    fn fail(&self, code: Code) -> SessionError {
-        self.h.change(|s, e| s.fail(code, e));
-        SessionError::Protocol { code }
+    fn fail(&self, source: ProtocolError) -> SessionError {
+        self.h.change(|s, e| s.fail(source.clone(), e));
+        SessionError::Protocol { source }
     }
     async fn chunk(&mut self, max: NonZeroUsize) -> Result<Option<Bytes>> {
         let _wait = Registration::new(&self.h, self.key, false);
@@ -248,7 +252,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
             })
         }))?;
         let Some(data) = data else {
-            return Poll::Ready(Err(self.fail(Code::TRUNCATED_OBJECT)));
+            return Poll::Ready(Err(self.fail(ProtocolError::TruncatedObject)));
         };
         self.cursor.remaining -= data.len() as u64;
         if self.cursor.remaining == 0 {
@@ -274,7 +278,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                 .records
                 .iter()
                 .find_map(|(&n, r)| (r.receiving() && r.alias == Some(a)).then_some(n))
-                .ok_or(SessionError::Closed)?;
+                .ok_or(SessionError::RequestEnded)?;
             let object = data::Object {
                 gaps,
                 location: mystia_wire::params::Location {
@@ -346,7 +350,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                 self.cursor.remaining = head.length;
                 Ok(Some(head))
             }
-            Ok(None) if self.cursor.input.started() => Err(self.fail(Code::TRUNCATED_OBJECT)),
+            Ok(None) if self.cursor.input.started() => {
+                Err(self.fail(ProtocolError::TruncatedObject))
+            }
             Ok(None) => {
                 if let Some(id) = self.cursor.previous {
                     self.observe(
@@ -366,7 +372,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                     .change(|s, e| s.malformed(TrackAlias(self.header.track_alias), e));
                 Err(SessionError::MalformedTrack)
             }
-            Err(SessionError::Wire { source }) => Err(self.fail(violation(source))),
+            Err(SessionError::Wire { source }) => Err(self.fail(ProtocolError::Wire { source })),
             Err(err) => Err(err),
         }
     }

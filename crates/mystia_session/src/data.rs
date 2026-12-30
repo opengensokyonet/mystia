@@ -516,7 +516,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
         cx: &mut Context<'_>,
         ctrl: &mut Control<T, C>,
         next: &mut Option<C::Instant>,
-    ) -> core::result::Result<(), Code> {
+    ) -> core::result::Result<(), CloseCause> {
         let (limit, timeout, alias) = h
             .shared
             .with(|s| (s.cfg.streams, s.cfg.message_timeout, s.cfg.alias_timeout));
@@ -558,7 +558,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                     Poll::Pending => {}
                     Poll::Ready(Ok(Some(kind))) => p.kind = Kind::Known(kind),
                     Poll::Ready(Err(SessionError::Wire { source })) => {
-                        return Err(violation(source));
+                        return Err(source.into());
                     }
                     _ => {
                         self.pending.remove(i);
@@ -608,7 +608,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                             continue;
                         }
                         Poll::Ready(Err(SessionError::Wire { source })) => {
-                            return Err(violation(source));
+                            return Err(source.into());
                         }
                         Poll::Ready(_) => {
                             self.pending.remove(i);
