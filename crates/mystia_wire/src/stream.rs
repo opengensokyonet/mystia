@@ -1,7 +1,8 @@
 //! Unidirectional classification and subgroup headers.
 use crate::{fields::*, kvp::*};
 use alloc::vec::Vec;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use nitori_bytes::SplitTo;
 
 /// Table 2. Discard padding until FIN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ pub struct SubgroupHeader {
 }
 impl SubgroupHeader {
     /// Decode after classification, leaving the first object untouched.
-    pub fn decode(flags: SubgroupFlags, b: &mut impl Binary) -> Result<Self> {
+    pub fn decode(flags: SubgroupFlags, b: &mut (impl Buf + Clone)) -> Result<Self> {
         header(b, |b| {
             let f = flags.0;
             Ok(Self {
@@ -146,7 +147,7 @@ pub struct ObjectHead<B = Bytes> {
     /// Implicitly normal for a nonempty payload.
     pub status: ObjectStatus,
 }
-impl<B: Binary> ObjectHead<B> {
+impl<B: Buf + SplitTo + Clone> ObjectHead<B> {
     /// Decode a single header and commit its ID only on success. Supply None
     /// for the first object and skip the payload before reading another header.
     /// The limit bounds the entire property block in bytes. On any failure
@@ -188,6 +189,8 @@ impl<B: Binary> ObjectHead<B> {
             })
         })
     }
+}
+impl<B: AsRef<[u8]>> ObjectHead<B> {
     /// Encode the header relative to the previous absolute object ID.
     pub fn encode(&self, properties: bool, previous: Option<u64>) -> Result<Vec<u8>> {
         Ok(self.encode_with_property_size(properties, previous)?.value)

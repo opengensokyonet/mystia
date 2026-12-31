@@ -14,11 +14,11 @@ Media over QUIC Transport (MOQT, `draft-ietf-moq-transport-23`) for [Open Gensok
 | `transport` | yes | `mystia::transport` | [`mystia_transport`](https://docs.rs/mystia_transport) | Protocol-neutral stream and datagram session transport traits. |
 | `session` | yes | `mystia::session` | [`mystia_session`](https://docs.rs/mystia_session) | Bidirectional MOQT `draft-23` endpoint session driver and handles. Implies `wire` and `transport`. |
 | `transport-memory` | no | `mystia::transport_memory` | [`mystia_transport_memory`](https://docs.rs/mystia_transport_memory) | Deterministic in-memory peer-to-peer transport with fault injection. Implies `transport`. |
-| `std` | no | — | — | Adds `MutexSynchronization` to enabled session and memory transport modules. Local synchronization remains available. |
+| `std` | yes | — | — | Adds `MutexSynchronization` to enabled session and memory transport modules. Local synchronization remains available. |
 
 ## Installation
 
-Default `no_std + alloc` features (`wire`, `transport`, `session`):
+The default features are `std`, `wire`, `transport`, and `session`. For `no_std + alloc`, set `default-features = false` and select modules explicitly, for example `features = ["session"]`.
 
 ```toml
 [dependencies]

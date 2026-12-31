@@ -33,10 +33,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> Drop for ResetGuard<'_, T, C, Z
         });
         if let Some(waker) = wake {
             #[cfg(feature = "std")]
-            if std::thread::panicking() {
-                // Preserve the original transport panic if the driver wake also fails.
-                let _ = std::panic::catch_unwind(|| waker.wake());
-                return;
+            {
+                extern crate std;
+                if std::thread::panicking() {
+                    // Preserve the original transport panic if the driver wake also fails.
+                    let _ = std::panic::catch_unwind(|| waker.wake());
+                    return;
+                }
             }
             waker.wake();
         }

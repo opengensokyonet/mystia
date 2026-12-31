@@ -247,18 +247,17 @@ impl<Z: Synchronization> ReadChunk for MemoryReceive<Z> {
     }
 }
 impl<Z: Synchronization> Skip for MemoryReceive<Z> {
-    type Count = usize;
-    fn poll_skip<'v, M: nitori_io::Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
-        max: M,
+        max: usize,
     ) -> Poll<Result<Option<usize>>>
     where
         Self: 'v,
     {
         host.get_pin_mut()
             .get_mut()
-            .take(cx, max.min(usize::MAX))
+            .take(cx, max)
             .map_ok(|v| v.map(|b| b.len()))
     }
 }

@@ -6,11 +6,6 @@ use bytes::Buf;
 use nitori_bytes::SplitTo;
 use snafu::Snafu;
 
-/// Contiguous, splittable binary fields such as Bytes and borrowed slices.
-/// The buffer, slice and split views must describe exactly the same bytes.
-pub trait Binary: Buf + SplitTo + Clone + AsRef<[u8]> {}
-impl<T: Buf + SplitTo + Clone + AsRef<[u8]>> Binary for T {}
-
 /// Recovery at the boundary that detected a wire error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorScope {
@@ -165,7 +160,7 @@ impl WireError {
 }
 /// Only an unbounded stream may ask for additional input. Commit the cursor
 /// once, after the entire header succeeds.
-pub(crate) fn header<B: Binary, T>(
+pub(crate) fn header<B: Clone, T>(
     input: &mut B,
     read: impl FnOnce(&mut B) -> Result<T>,
 ) -> Result<T> {
@@ -180,31 +175,38 @@ pub(crate) fn header<B: Binary, T>(
     }
 }
 pub(crate) type Result<T> = core::result::Result<T, WireError>;
-pub(crate) fn byte(b: &mut impl Binary) -> Result<u8> {
+pub(crate) fn byte(b: &mut impl Buf) -> Result<u8> {
     if b.has_remaining() {
         Ok(b.get_u8())
     } else {
         Err(WireError::Truncated { missing: 1 })
     }
 }
-pub(crate) fn take<B: Binary>(b: &mut B, n: u64) -> Result<B> {
+pub(crate) fn take<B: Buf + SplitTo>(b: &mut B, n: u64) -> Result<B> {
     let missing = n.saturating_sub(b.remaining() as u64);
     b.split_to(n.try_into().map_err(|_| WireError::Truncated { missing })?)
         .map_err(|_| WireError::Truncated { missing })
 }
-pub(crate) fn number(b: &mut impl Binary) -> Result<u64> {
+pub(crate) fn number(b: &mut impl Buf) -> Result<u64> {
     let first = byte(b)?;
-    let tail = take(b, first.leading_ones().into())?;
-    Ok(VarIntField::from_bytes(first, tail.as_ref()).value())
+    let width = first.leading_ones() as usize;
+    if b.remaining() < width {
+        return Err(WireError::Truncated {
+            missing: (width - b.remaining()) as u64,
+        });
+    }
+    let mut tail = [0; 8];
+    b.copy_to_slice(&mut tail[..width]);
+    Ok(VarIntField::from_bytes(first, &tail[..width]).value())
 }
-pub(crate) fn binary<B: Binary>(b: &mut B, max: u64) -> Result<B> {
+pub(crate) fn binary<B: Buf + SplitTo>(b: &mut B, max: u64) -> Result<B> {
     let n = number(b)?;
     if n > max {
         return Err(WireError::FieldLengthExceeded);
     }
     take(b, n)
 }
-pub(crate) fn end(b: &impl Binary) -> Result<()> {
+pub(crate) fn end(b: &impl Buf) -> Result<()> {
     if b.has_remaining() {
         Err(WireError::Trailing)
     } else {
@@ -220,12 +222,15 @@ pub(crate) fn append(out: &mut Vec<u8>, b: &impl AsRef<[u8]>) {
     put(out, bytes.len() as u64);
     out.extend_from_slice(bytes)
 }
-pub(crate) fn namespace<B: Binary>(b: &mut B) -> Result<Vec<B>> {
+pub(crate) const MAX_NAMESPACE_FIELDS: u64 = 32;
+pub(crate) const MAX_TRACK_NAME_BYTES: u64 = 4096;
+
+pub(crate) fn namespace<B: Buf + SplitTo>(b: &mut B) -> Result<Vec<B>> {
     let count = number(b)?;
-    if count > 32 {
+    if count > MAX_NAMESPACE_FIELDS {
         return Err(WireError::InvalidTrackNamespace);
     }
-    let mut budget = 4096;
+    let mut budget = MAX_TRACK_NAME_BYTES;
     let mut fields = Vec::new();
     for _ in 0..count {
         let field = binary(b, budget)?;

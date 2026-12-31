@@ -35,6 +35,19 @@ fn registered_messages() {
     assert_eq!(cases.len(), 18);
     for &(id, b) in cases {
         let value = Message::decode_body(MessageType::try_from(id).unwrap(), b).unwrap();
+        let mut frame = if id == 0x2f00 {
+            vec![0xaf, 0]
+        } else {
+            vec![id as u8]
+        };
+        frame.push(b.len() as u8);
+        frame.extend_from_slice(b);
+        frame.push(99);
+        let mut source = DirectAccess(frame.as_slice());
+        let streamed = ready(read_message(&mut source, 65535)).unwrap();
+        assert_eq!(streamed.body.as_ref(), b);
+        assert_eq!(source.0, [99]);
+        assert_eq!(streamed.message.kind(), value.message.kind());
         assert_eq!(value.message.kind() as u64, id);
         assert_eq!(value.message.encode_body().unwrap().as_ref(), b);
     }
@@ -386,6 +399,10 @@ fn parameter_encodings_and_allowed_messages() {
                     body.as_slice(),
                     "{kind:?} {id}"
                 );
+                let mut frame = vec![kind as u8, body.len() as u8];
+                frame.extend_from_slice(&body);
+                let streamed = ready(read_message(DirectAccess(frame.as_slice()), 65535)).unwrap();
+                assert_eq!(streamed.body.as_ref(), body.as_slice());
                 accepted += 1;
             } else {
                 assert_eq!(
@@ -423,4 +440,76 @@ fn publish_can_have_both_filter_and_track_diagnostics() {
         panic!()
     };
     assert_eq!(parameters.len(), 2);
+}
+
+#[test]
+fn unread_tail_stays_on_the_source_after_a_complete_message() {
+    use nitori_codec::{DecodeToEndError, PayloadError};
+
+    for (kind, body) in [
+        (MessageType::Goaway, &[0, 128, 0][..]),
+        (MessageType::RequestUpdate, &[1, 1, 35, 1, 10, 1]),
+        (MessageType::NamespaceDone, &[1, 1, 65]),
+    ] {
+        let mut frame = vec![kind as u8, body.len() as u8 + 2];
+        frame.extend_from_slice(body);
+        frame.extend([41, 42, 14, 1, 0]);
+        let mut input = DirectAccess(frame.as_slice());
+        assert!(matches!(
+            ready(read_message(&mut input, 65535)),
+            Err(ReadMessageError::Payload {
+                source: DecodeToEndError::Unread { left },
+            }) if left.get() == 2
+        ));
+        assert_eq!(input.0, [41, 42, 14, 1, 0]);
+    }
+    // Physical EOF before the last field differs from a short declared body.
+    assert!(matches!(
+        ready(read_message(DirectAccess(&[16, 2, 0][..]), 65535)),
+        Err(ReadMessageError::Payload {
+            source: DecodeToEndError::Value {
+                source: PayloadError::Truncated { missing },
+            },
+        }) if missing.get() == 1
+    ));
+    let mut short = DirectAccess(&[16, 1, 0, 99][..]);
+    assert!(matches!(
+        ready(read_message(&mut short, 65535)),
+        Err(ReadMessageError::Wire {
+            source: WireError::Truncated { missing: 1 },
+        })
+    ));
+    assert_eq!(short.0, [99]);
+}
+
+#[test]
+fn queries_and_output_do_not_require_decoding() {
+    use mystia_wire::kvp::PropertyIndex;
+    struct Opaque;
+    let message = Message::Goaway {
+        uri: Opaque,
+        timeout: 0,
+    };
+    assert_eq!(message.kind(), MessageType::Goaway);
+    fn inspect<B>(index: &PropertyIndex<B>) {
+        assert!(index.entries().is_empty());
+        assert_eq!(index.get(2).count(), 0);
+        assert_eq!(index.mandatory_keys().count(), 0);
+        assert_eq!(index.index_bytes(), Some(0));
+    }
+    let Message::RequestOk {
+        properties: Ok(index),
+        ..
+    } = Message::decode_body(MessageType::RequestOk, &[0][..])
+        .unwrap()
+        .message
+    else {
+        panic!()
+    };
+    inspect(&index);
+    let message = Message::Goaway {
+        uri: vec![65],
+        timeout: 1,
+    };
+    assert_eq!(message.frame(3).unwrap().payload.as_ref(), [1, 65, 1]);
 }

@@ -16,7 +16,7 @@ categories = ["network-programming", "multimedia", "no-std"]
 all-features = true
 
 [features]
-default = ["wire", "transport", "session"]
+default = ["std", "wire", "transport", "session"]
 std = [
     "mystia_wire?/std",
     "mystia_transport?/std",

@@ -2,7 +2,7 @@
 
 Protocol-neutral stream and datagram session transport traits (`Transport`, `StreamCredit`, `ReceiveStream`, `SendStream`, `ReliableReset`, `BidirectionalStream`) for Media over QUIC Transport (`mystia`).
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Builds in `no_std` environments with `alloc` (opt-in `std`) and forbids `unsafe` code. `mystia_transport` declares no nightly language features itself, but depends transitively on `nitori_call` and `nitori_io`, so consumer builds require nightly Rust (`nightly-2026-12-22`). Also re-exported as `mystia::transport` from [`mystia`](https://docs.rs/mystia).
+> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Builds in `no_std` environments with `alloc` (default `std`) and forbids `unsafe` code. `mystia_transport` declares no nightly language features itself, but depends transitively on `nitori_call` and `nitori_io`, so consumer builds require nightly Rust (`nightly-2026-12-22`). Also re-exported as `mystia::transport` from [`mystia`](https://docs.rs/mystia).
 
 ## Installation
 
@@ -11,11 +11,11 @@ Protocol-neutral stream and datagram session transport traits (`Transport`, `Str
 mystia_transport = "0.1.0-alpha.1"
 ```
 
-With `std` support forwarded to `bytes`, `snafu`, and `nitori_io`:
+For `no_std + alloc`, disable the default features.
 
 ```toml
 [dependencies]
-mystia_transport = { version = "0.1.0-alpha.1", features = ["std"] }
+mystia_transport = { version = "0.1.0-alpha.1", default-features = false }
 ```
 
 ## Implementer contract
@@ -30,7 +30,7 @@ Concrete backends (such as `mystia_transport_memory`, or future QUIC and WebTran
 
 ### Stream halves and reset semantics (`ReceiveStream`, `SendStream`, `ReliableReset`)
 
-- `ReceiveStream` builds on `nitori_call::Receiver` with `nitori_io::Read<Metadata = ()> + ReadChunk<Chunk = Bytes> + Skip<Count = usize>`.
+- `ReceiveStream` builds on `nitori_call::Receiver` with `nitori_io::Read<Metadata = ()> + ReadChunk<Chunk = Bytes> + Skip`.
   - `stop_sending(code)` abandons reads and asks the peer to stop writing; it must also return `Ok(())` when the receive direction is already confirmed terminal, returning `Err` only if termination cannot be established.
   - `peer_reset_code(error)` classifies a read failure into `Observation` without consulting mutable stream state.
 - `SendStream` builds on `nitori_call::Receiver` with `nitori_io::Write<(), Report: Combine>`.

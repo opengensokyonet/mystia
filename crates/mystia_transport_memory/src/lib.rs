@@ -12,7 +12,7 @@
 //!
 //! # Feature flags
 //!
-//! - `std` *(opt-in)* adds `MutexSynchronization` for cross-thread use.
+//! - `std` *(enabled by default)* adds `MutexSynchronization` for cross-thread use.
 //!   [`RefCellSynchronization`] stays single-threaded with or without `std`.
 //!   Streams and datagrams share the family selected in [`pair`].
 //!
@@ -62,6 +62,8 @@
 #![warn(missing_docs)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 use alloc::{
     collections::{BTreeMap, VecDeque},

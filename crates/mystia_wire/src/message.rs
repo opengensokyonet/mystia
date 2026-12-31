@@ -7,7 +7,8 @@ use crate::{
     params::{self, Parameter, Token},
 };
 use alloc::vec::Vec;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use nitori_bytes::SplitTo;
 mod frame;
 mod redirect;
 pub use frame::*;
@@ -277,33 +278,39 @@ impl<B> DecodedMessage<B> {
         self.request_error.iter().chain(track)
     }
 }
-fn track_properties<B: Binary>(b: &mut B) -> Result<Result<PropertyIndex<B>>> {
+const MAX_REASON_BYTES: u64 = 1024;
+const MAX_GOAWAY_URI_BYTES: u64 = 8192;
+
+fn track_properties<B: Buf + SplitTo + Clone>(b: &mut B) -> Result<Result<PropertyIndex<B>>> {
     let entries = decode_list(rest(b)?)?;
     PropertyIndex::with_diagnostics(entries, Scope::Track)
 }
-fn name_field<B: Binary>(b: &mut B, namespace: &[B]) -> Result<B> {
+fn name_field<B: Buf + SplitTo>(b: &mut B, namespace: &[B]) -> Result<B> {
     let used = namespace.iter().map(|f| f.remaining() as u64).sum::<u64>();
-    binary(b, 4096 - used)
+    binary(b, MAX_TRACK_NAME_BYTES - used)
 }
-fn track_name<B: Binary>(b: &mut B, namespace: &[B]) -> Result<B> {
+fn track_name<B: Buf + SplitTo>(b: &mut B, namespace: &[B]) -> Result<B> {
     let name = name_field(b, namespace)?;
     if !name.has_remaining() {
         return Err(WireError::EmptyTrackName);
     }
     Ok(name)
 }
-fn rest<B: Binary>(b: &mut B) -> Result<B> {
+fn rest<B: Buf + SplitTo>(b: &mut B) -> Result<B> {
     let n = b.remaining();
     take(b, n as u64)
 }
-fn reason<B: Binary>(b: &mut B) -> Result<B> {
-    let bytes = binary(b, 1024)?;
+fn reason<B: Buf + SplitTo + AsRef<[u8]>>(b: &mut B) -> Result<B> {
+    let bytes = binary(b, MAX_REASON_BYTES)?;
     core::str::from_utf8(bytes.as_ref()).map_err(|source| WireError::Reason { source })?;
     Ok(bytes)
 }
 // REQUEST_OK and REQUEST_UPDATE include the union across requests.
 // The session can narrow those sets once it knows the originating request.
-fn parameters<B: Binary>(kind: MessageType, b: &mut B) -> Result<Vec<Parameter<B>>> {
+fn parameters<B: Buf + SplitTo + AsRef<[u8]>>(
+    kind: MessageType,
+    b: &mut B,
+) -> Result<Vec<Parameter<B>>> {
     use MessageType::*;
     let parameters = params::decode(b)?;
     for parameter in &parameters {
@@ -326,7 +333,7 @@ fn parameters<B: Binary>(kind: MessageType, b: &mut B) -> Result<Vec<Parameter<B
     }
     Ok(parameters)
 }
-fn setup<B: Binary>(raw: B) -> Result<Vec<KeyValue<B>>> {
+fn setup<B: Buf + SplitTo + AsRef<[u8]>>(raw: B) -> Result<Vec<KeyValue<B>>> {
     let entries = decode_list(raw)?;
     KvpPayload::<CoreSetupOptions, _>::borrowed(&entries)?;
     control_limit(&entries)?;
@@ -334,12 +341,12 @@ fn setup<B: Binary>(raw: B) -> Result<Vec<KeyValue<B>>> {
         if let KeyValue::Bytes(v) = item
             && u64::from(v.key()) == 3
         {
-            Token::decode(v.value().clone())?;
+            Token::decode(v.value().as_ref())?;
         }
     }
     Ok(entries)
 }
-impl<B: Binary> Message<B> {
+impl<B> Message<B> {
     /// The Table 5 identifier.
     pub fn kind(&self) -> MessageType {
         match self {
@@ -363,7 +370,11 @@ impl<B: Binary> Message<B> {
             Self::RequestError { .. } => MessageType::RequestError,
         }
     }
+}
+impl<B: Buf + SplitTo + Clone + AsRef<[u8]>> Message<B> {
     /// Decode an exact body. The enclosing header must first pass its size check.
+    /// Cloning the cursor must preserve the original bytes. Each split must
+    /// expose the same remaining bytes through its buffer and slice views.
     /// Session violations fail decoding. Inspect [`DecodedMessage::diagnostics`]
     /// before accepting the message, and apply the original request scope and
     /// receiver role to any [`Redirect`] returned by [`Self::redirect`].
@@ -375,7 +386,7 @@ impl<B: Binary> Message<B> {
                 options: setup(rest(b)?)?,
             },
             MessageType::Goaway => Self::Goaway {
-                uri: binary(b, 8192)?,
+                uri: binary(b, MAX_GOAWAY_URI_BYTES)?,
                 timeout: number(b)?,
             },
             MessageType::Subscribe => {
@@ -501,6 +512,8 @@ impl<B: Binary> Message<B> {
             request_error,
         })
     }
+}
+impl<B: AsRef<[u8]>> Message<B> {
     /// Serialize and validate a complete body before exposing any bytes to a sink.
     pub fn encode_body(&self) -> Result<Bytes> {
         let mut bytes = Vec::new();

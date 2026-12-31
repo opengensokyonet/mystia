@@ -1,7 +1,8 @@
 //! Delta-coded key/value sequences (§8.3). Only object properties use an
 //! additional length. Setup options, error details and track properties
 //! occupy the remainder of the enclosing message.
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use nitori_bytes::SplitTo;
 use nitori_call::ReceiverAccess;
 use nitori_io::{AtEnd, ExactLen, ExactLenExt, KnownLen};
 use snafu::Snafu;
@@ -157,19 +158,19 @@ mod properties;
 pub use properties::PropertyIndex;
 
 use crate::{
-    Binary, WireError,
+    WireError,
     fields::{append, number, put, take},
 };
 use alloc::vec::Vec;
 /// Decode one complete, already bounded list, starting at absolute key zero.
-pub fn decode_list<B: Binary>(raw: B) -> Result<Vec<KeyValue<B>>, WireError> {
+pub fn decode_list<B: Buf + SplitTo>(raw: B) -> Result<Vec<KeyValue<B>>, WireError> {
     let mut entries = Vec::new();
     decode_list_into(raw, &mut entries)?;
     Ok(entries)
 }
 // Retain complete entries on failure so a bounded inner list can check
 // its prefix before assigning a recovery scope to a truncated suffix.
-fn decode_list_into<B: Binary>(
+fn decode_list_into<B: Buf + SplitTo>(
     mut raw: B,
     entries: &mut Vec<KeyValue<B>>,
 ) -> Result<(), WireError> {

@@ -12,7 +12,7 @@
 //!
 //! # Feature flags
 //!
-//! - `std` *(opt-in)* adds `MutexSynchronization` for cross-thread use.
+//! - `std` *(enabled by default)* adds `MutexSynchronization` for cross-thread use.
 //!   [`RefCellSynchronization`] also accepts single-threaded transports and
 //!   diagnostics with or without `std`. Choose the family in [`Session::new`].
 //!
@@ -169,7 +169,7 @@
 #![recursion_limit = "512"]
 
 extern crate alloc;
-#[cfg(any(test, feature = "std"))]
+#[cfg(test)]
 extern crate std;
 
 use alloc::{

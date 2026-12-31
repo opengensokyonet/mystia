@@ -2,7 +2,7 @@
 
 Deterministic in-memory peer-to-peer implementation of `mystia_transport` with bounded flow-control windows, manual acknowledgement/close stepping, and fault injection.
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Builds in `no_std` environments with `alloc` (opt-in `std` for `Arc<Mutex<_>>`), forbids `unsafe` code, and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`). Also re-exported as `mystia::transport_memory` from [`mystia`](https://docs.rs/mystia) when the `transport-memory` feature is enabled.
+> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Builds in `no_std` environments with `alloc` (default `std` for `Arc<Mutex<_>>`), forbids `unsafe` code, and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`). Also re-exported as `mystia::transport_memory` from [`mystia`](https://docs.rs/mystia) when the `transport-memory` feature is enabled.
 
 ## Installation
 
@@ -15,7 +15,7 @@ mystia_transport_memory = "0.1.0-alpha.1"
 nitori_io = "0.1.0-alpha.2"
 ```
 
-Use `pair::<RefCellSynchronization>` for single-threaded endpoints with or without `std`. For cross-thread endpoints, enable `features = ["std"]` and call `pair::<MutexSynchronization>`. Streams and datagrams inherit the endpoint’s synchronization family.
+Use `pair::<RefCellSynchronization>` for single-threaded endpoints with or without `std`. With the default `std` feature, cross-thread endpoints can use `pair::<MutexSynchronization>`. Streams and datagrams inherit the endpoint’s synchronization family.
 
 ## Quick start: pairing, bounded windows, and delayed acknowledgement
 

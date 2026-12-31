@@ -2,8 +2,8 @@
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use nitori_hetero::{
-    list::{List, List0, NonEmpty},
-    sum::{Sum, Sum0},
+    list::{FullList, List, List0},
+    sum::{FullSum, Sum, Sum0},
 };
 use nitori_tlv::ClaimedValues;
 
@@ -98,6 +98,22 @@ impl<P> Claim<P> {
 /// type Overlap = List![Properties, Properties];
 /// const _: () = Overlap::VALID;
 /// ```
+///
+/// First use also checks claims across segment boundaries, even if the
+/// caller never reads [`Registry::VALID`] explicitly.
+///
+/// ```compile_fail,E0080
+/// use mystia_wire::kvp::{Part, Properties, Registry, Scope};
+/// use nitori_hetero::List;
+/// use nitori_tlv::ClaimedValues;
+/// enum Empty {}
+/// impl Part for Empty {
+///     const CLAIMED: ClaimedValues<u64> = ClaimedValues::NONE;
+///     fn scope(_: u64) -> Scope { Scope::Both }
+/// }
+/// type Overlap = List![Properties, Empty, Empty, Empty, Empty, Empty, Empty, Properties];
+/// let _ = Overlap::slots();
+/// ```
 pub trait Registry: List {
     /// All claimed absolute keys.
     const CLAIMED: ClaimedValues<u64>;
@@ -139,61 +155,81 @@ impl Registry for List0 {
     }
     fn record(_: &mut List0, _: u64, _: usize) {}
 }
+// Compare each part with its peers and the union of all later segments.
+// The tail checks its own internal overlaps.
+const fn disjoint(claims: &[&ClaimedValues<u64>]) -> bool {
+    let mut i = 0;
+    while i < claims.len() {
+        let mut j = i + 1;
+        while j < claims.len() {
+            if !claims[i].is_disjoint(claims[j]) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
 macro_rules! registries {
-    (empty $list:path) => {};
-    (segment $l:ident::list::$list:ident; $rest:ident $tail:ident;
-        ($head:ident $value:ident) $(($item:ident $other:ident))*) => {
-        impl<P: Part, $($item,)* $rest: nitori_hetero::list::FullList, T: Registry>
-            Registry for $l::list::$list<P, $($item,)* $rest>
+    (@join $rest:ident;) => { $rest::CLAIMED };
+    (@join $rest:ident; $first:ident, $($item:ident,)*) => {
+        ClaimedValues::Join(&$first::CLAIMED, &registries!(@join $rest; $($item,)*))
+    };
+    (empty $list:path, $sum:path) => {};
+    (segment $l:ident::list::$list:ident, $s:ident::sum::$sum:ident;
+        $rest:ident $tail:ident, $remaining:ident $next:ident;
+        $(($item:ident $ty:ident $value:ident $variant:ident $index:literal))+) => {
+        impl<$($item: Part,)+ $rest> Registry for $l::list::$list<$($item,)+ $rest>
         where
-            Self: NonEmpty<Tail = T>,
-            <T::Slots as List>::Prepended<Indices<P>>: NonEmpty<Head = Indices<P>, Tail = T::Slots>,
+            $rest: FullList + Registry<Slots: FullList, Owner: FullSum>,
         {
-            const CLAIMED: ClaimedValues<u64> = ClaimedValues::join(&P::CLAIMED, &T::CLAIMED);
-            const VALID: () = {
-                let () = T::VALID;
-                assert!(P::CLAIMED.is_disjoint(&T::CLAIMED))
+            const CLAIMED: ClaimedValues<u64> = {
+                let () = Self::VALID;
+                registries!(@join $rest; $($item,)+)
             };
-            type Slots = <T::Slots as List>::Prepended<Indices<P>>;
-            type Owner = <T::Owner as Sum>::Prepended<Claim<P>>;
+            const VALID: () = const {
+                let () = $rest::VALID;
+                assert!(disjoint(&[$(&$item::CLAIMED,)+ &$rest::CLAIMED]), "overlapping KVP claims");
+            };
+            type Slots = $l::list::$list<$(Indices<$item>,)+ $rest::Slots>;
+            type Owner = $s::sum::$sum<$(Claim<$item>,)+ $rest::Owner>;
+
             fn owner(key: u64) -> Option<Self::Owner> {
                 let () = Self::VALID;
-                if P::CLAIMED.contains(key) {
-                    Some(T::Owner::inject_head(Claim {
-                        key,
-                        part: PhantomData,
-                    }))
-                } else {
-                    T::owner(key).map(Sum::inject_tail)
-                }
+                $(if $item::CLAIMED.contains(key) {
+                    return Some($s::sum::$sum::$variant(Claim { key, part: PhantomData }));
+                })+
+                $rest::owner(key).map($s::sum::$sum::$next)
             }
             fn rule(key: u64) -> Option<Rule> {
                 let () = Self::VALID;
-                if P::CLAIMED.contains(key) {
-                    Some(Rule {
-                        scope: P::scope(key),
-                        repeatable: P::repeatable(key),
-                    })
-                } else {
-                    T::rule(key)
-                }
+                $(if $item::CLAIMED.contains(key) {
+                    return Some(Rule {
+                        scope: $item::scope(key),
+                        repeatable: $item::repeatable(key),
+                    });
+                })+
+                $rest::rule(key)
             }
             fn slots() -> Self::Slots {
-                T::slots().prepend(Indices {
+                let () = Self::VALID;
+                $l::list::$list($(Indices::<$item> {
                     positions: Vec::new(),
                     part: PhantomData,
-                })
+                },)+ $rest::slots())
             }
             fn record(slots: &mut Self::Slots, key: u64, index: usize) {
-                let mut parts = core::mem::replace(slots, Self::slots()).pop_head();
-                if P::CLAIMED.contains(key) {
-                    parts.head.positions.push(index)
-                } else {
-                    T::record(&mut parts.tail, key, index)
-                }
-                *slots = parts.tail.prepend(parts.head);
+                let () = Self::VALID;
+                let $l::list::$list($($value,)+ $tail) = slots;
+                $(if $item::CLAIMED.contains(key) {
+                    $value.positions.push(index);
+                    return;
+                })+
+                $rest::record($tail, key, index);
             }
         }
     };
 }
-nitori_hetero::for_list_shapes!(registries);
+nitori_hetero::for_list_sum_shapes!(registries);

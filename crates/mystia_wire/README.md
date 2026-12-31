@@ -2,7 +2,7 @@
 
 Wire format for Media over QUIC Transport (`draft-ietf-moq-transport-23`): `vi64` variable-length integers, key-value pairs, parameters, control/request messages, subgroup headers, datagram headers, and error codes.
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking `draft-ietf-moq-transport-23`. Public APIs and wire encodings may change before stability. Builds in `no_std` environments with `alloc` (opt-in `std`), forbids `unsafe` code, and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`, `const_trait_impl`). Also re-exported as `mystia::wire` from [`mystia`](https://docs.rs/mystia).
+> **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking `draft-ietf-moq-transport-23`. Public APIs and wire encodings may change before stability. Builds in `no_std` environments with `alloc` (default `std`), forbids `unsafe` code, and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`, `const_trait_impl`). Also re-exported as `mystia::wire` from [`mystia`](https://docs.rs/mystia).
 
 ## Installation
 

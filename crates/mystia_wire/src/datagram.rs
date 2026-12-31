@@ -1,7 +1,8 @@
 //! Object datagrams have no subgroup identifier.
 use crate::{fields::*, kvp::*, stream::ObjectStatus};
 use alloc::vec::Vec;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use nitori_bytes::SplitTo;
 /// Exactly one of a status or an implicit-length payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content<B = Bytes> {
@@ -37,7 +38,7 @@ pub enum Datagram<B = Bytes> {
         content: Content<B>,
     },
 }
-impl<B: Binary> Datagram<B> {
+impl<B: Buf + SplitTo + Clone> Datagram<B> {
     /// Decode a complete datagram. Session violations fail decoding.
     /// Track violations retain the alias and object location in the result.
     pub fn decode(b: B) -> Result<Self> {
@@ -101,6 +102,8 @@ impl<B: Binary> Datagram<B> {
             },
         })
     }
+}
+impl<B: AsRef<[u8]>> Datagram<B> {
     /// Encode using implicit zero IDs when possible. Padding has no additional bytes.
     pub fn encode(&self) -> Result<Vec<u8>> {
         Ok(self.encode_with_property_size()?.value)

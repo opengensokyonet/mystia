@@ -157,11 +157,18 @@ fn segmented_registry_preserves_order() {
     }
     check::<List![Properties, Extension]>();
     check::<List![Extension, Empty, Properties]>();
-    check::<
-        List![
-            Extension, Empty, Empty, Empty, Empty, Empty, Empty, Properties
-        ],
-    >();
+    type Across = List![
+        Extension, Empty, Empty, Empty, Empty, Empty, Empty, Properties
+    ];
+    check::<Across>();
+    let mut slots = Across::slots();
+    Across::record(&mut slots, 100, 0);
+    Across::record(&mut slots, 99, 1);
+    Across::record(&mut slots, 2, 2);
+    Across::record(&mut slots, 100, 3);
+    let nitori_hetero::list_pat![first, _, _, _, _, _, _, last] = slots;
+    assert_eq!(first.positions(), [0, 3]);
+    assert_eq!(last.positions(), [2]);
 }
 
 #[test]
@@ -278,4 +285,133 @@ fn stream_delta_overflow_and_skip_failure_are_terminal() {
         ready(Next::<&mut KvpStream<_>>::decode_from(&mut stream)),
         Err(ReadEntryError::Poisoned)
     ));
+}
+
+#[test]
+fn payload_loans_report_the_host_error_without_a_poison_wrapper() {
+    use nitori_codec::{BoundedPayload, PayloadError, PayloadLimit};
+    use nitori_io::ReadExt;
+
+    fn truncated(mut loan: BoundedPayload<&mut DirectAccess<&[u8]>, u16, &mut PayloadLimit<u16>>) {
+        let mut buf = [0u8; 1];
+        assert!(matches!(
+            ready(loan.read(&mut &mut buf[..])),
+            Err(PayloadError::Truncated { missing }) if missing.get() == 1
+        ));
+        assert!(loan.truncated());
+    }
+
+    type Next<S> = Option<DecodedKeyValue<S>>;
+    let source = || KvpStream::new(DirectAccess(&[1, 1][..]));
+    let mut stream = source();
+    if let Some(DecodedKeyValue::Bytes(_, _, mut p)) =
+        ready(Next::<&mut KvpStream<_>>::decode_from(&mut stream)).unwrap()
+    {
+        truncated(p.borrow_payload());
+    } else {
+        panic!()
+    }
+    assert!(matches!(
+        ready(Next::<&mut KvpStream<_>>::decode_from(&mut stream)),
+        Err(ReadEntryError::Skip {
+            source: PayloadError::Failed
+        })
+    ));
+    assert!(matches!(
+        ready(Next::<&mut KvpStream<_>>::decode_from(&mut stream)),
+        Err(ReadEntryError::Poisoned)
+    ));
+
+    let Some(DecodedKeyValue::Bytes(_, _, mut p)) =
+        ready(Next::<KvpStream<_>>::decode_from(source())).unwrap()
+    else {
+        panic!()
+    };
+    truncated(p.borrow_payload());
+    assert!(p.borrow_payload().truncated());
+}
+
+#[test]
+fn zero_and_maximum_deltas_round_trip() {
+    let mut raw = vec![0xff; 9];
+    raw.extend([0, 0, 0]);
+    let entries = decode_list(raw.as_slice()).unwrap();
+    assert_eq!(entries[0].key(), u64::MAX);
+    assert_eq!(entries[1].key(), u64::MAX);
+    let payload = KvpPayload::<CoreProperties, _>::new(entries).unwrap();
+    let mut out = DirectAccess(Vec::<u8>::new());
+    ready(payload.encode_into(&mut out)).unwrap();
+    assert_eq!(out.0, raw);
+}
+
+#[test]
+#[should_panic(expected = "validated KVP order changed")]
+fn consuming_iteration_cannot_wrap_a_decreasing_key() {
+    struct Reversed([KeyValue; 2]);
+    impl<'a> IntoIterator for &'a Reversed {
+        type Item = &'a KeyValue;
+        type IntoIter = std::slice::Iter<'a, KeyValue>;
+        fn into_iter(self) -> Self::IntoIter {
+            self.0.iter()
+        }
+    }
+    impl IntoIterator for Reversed {
+        type Item = KeyValue;
+        type IntoIter = std::iter::Rev<std::array::IntoIter<KeyValue, 2>>;
+        fn into_iter(self) -> Self::IntoIter {
+            self.0.into_iter().rev()
+        }
+    }
+    let values = Reversed([
+        KeyValue::Integer(0.try_into().unwrap(), 0),
+        KeyValue::Integer((u64::MAX - 1).try_into().unwrap(), 1),
+    ]);
+    let payload = KvpPayload::<CoreProperties, _>::new(values).unwrap();
+    ready(payload.encode_into(DirectAccess(Vec::<u8>::new()))).unwrap();
+}
+
+#[test]
+fn segmented_integer_does_not_require_splitting_or_a_contiguous_view() {
+    use bytes::Buf;
+    use mystia_wire::params::Token;
+    let cursor = (&[2, 0xc0, 0x12][..]).chain(&[0x34][..]);
+    assert!(matches!(Token::decode(cursor), Ok(Token::UseAlias(0x1234))));
+}
+
+#[test]
+fn integer_reads_advance_before_asking_for_another_chunk() {
+    use bytes::Buf;
+    use core::cell::Cell;
+
+    #[derive(Clone)]
+    struct Alternating<'a> {
+        bytes: &'a [u8],
+        short: Cell<bool>,
+        outstanding: Cell<bool>,
+    }
+    impl Buf for Alternating<'_> {
+        fn remaining(&self) -> usize {
+            self.bytes.len()
+        }
+        fn chunk(&self) -> &[u8] {
+            assert!(!self.outstanding.replace(true));
+            let width = if self.short.replace(!self.short.get()) {
+                1
+            } else {
+                2
+            };
+            &self.bytes[..width.min(self.bytes.len())]
+        }
+        fn advance(&mut self, n: usize) {
+            assert!(self.outstanding.replace(false));
+            self.bytes = &self.bytes[n..];
+        }
+    }
+    let mut cursor = Alternating {
+        bytes: &[255, 1, 2, 3, 4, 5, 6, 7, 8, 99],
+        short: Cell::new(true),
+        outstanding: Cell::new(false),
+    };
+    assert_eq!(decode_prefix(&mut cursor).unwrap(), 0x0102_0304_0506_0708);
+    assert_eq!(cursor.bytes, [99]);
 }

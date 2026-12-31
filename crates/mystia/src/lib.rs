@@ -34,14 +34,14 @@
 //! - `transport-memory` *(opt-in; implies `transport`)*: re-exports
 //!   `mystia_transport_memory` as `mystia::transport_memory`, providing a
 //!   deterministic in-memory peer-to-peer transport with fault injection.
-//! - `std` *(opt-in)*: forwards `std` to all enabled `mystia_*` crates,
+//! - `std` *(enabled by default)*: forwards `std` to all enabled `mystia_*` crates,
 //!   adding `MutexSynchronization` alongside `RefCellSynchronization`.
 //!   Select each family explicitly at transport and session construction.
 //!
 //! # Module overview
 //!
 //! - `wire` (`feature = "wire"`): `vi64`, `kvp`, `params`, `message`,
-//!   `stream`, `datagram`, `error_code`, `Binary`, `ErrorScope`, and
+//!   `stream`, `datagram`, `error_code`, `ErrorScope`, and
 //!   `WireError`.
 //! - `transport` (`feature = "transport"`): `Transport`, `StreamCredit`,
 //!   `ReceiveStream`, `SendStream`, `ReliableReset`, `BidirectionalStream`,
@@ -190,6 +190,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+#[cfg(test)]
+extern crate std;
 
 #[cfg(feature = "wire")]
 pub use mystia_wire as wire;

@@ -10,7 +10,7 @@ pub struct Redirect<B = Bytes> {
     /// Empty for namespace-scoped requests only.
     pub name: B,
 }
-impl<B: Binary> Redirect<B> {
+impl<B: Buf + SplitTo> Redirect<B> {
     /// Decode an exact detail value. The enclosing KVP already bounds the URI.
     pub fn decode(mut raw: B) -> Result<Self> {
         let connect_uri = binary(&mut raw, u16::MAX.into())?;
@@ -23,6 +23,8 @@ impl<B: Binary> Redirect<B> {
             name,
         })
     }
+}
+impl<B: Buf> Redirect<B> {
     /// Apply the receiver role and the original request's scope, which are
     /// unavailable from REQUEST_ERROR alone.
     pub fn validate(&self, request: MessageType, server: bool) -> Result<()> {
@@ -50,7 +52,7 @@ impl<B: Binary> Redirect<B> {
         Ok(())
     }
 }
-impl<B: Binary> Message<B> {
+impl<B: Buf + SplitTo + Clone> Message<B> {
     /// Resolve only applicable details. Validate the target against the
     /// originating request with [`Redirect::validate`] before following it.
     pub fn redirect(&self) -> Result<Option<Redirect<B>>> {

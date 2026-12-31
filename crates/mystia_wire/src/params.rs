@@ -2,7 +2,8 @@
 //! definition, independently of the parity of either key or delta.
 use crate::fields::*;
 use alloc::{collections::BTreeSet, vec::Vec};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use nitori_bytes::SplitTo;
 
 /// An absolute group and object coordinate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -13,7 +14,7 @@ pub struct Location {
     pub object: u64,
 }
 impl Location {
-    fn read(b: &mut impl Binary) -> Result<Self> {
+    fn read(b: &mut impl Buf) -> Result<Self> {
         Ok(Self {
             group: number(b)?,
             object: number(b)?,
@@ -46,7 +47,7 @@ pub enum LocationFilter {
     Next,
 }
 impl LocationFilter {
-    fn read(b: &mut impl Binary) -> Result<Self> {
+    fn read(b: &mut impl Buf) -> Result<Self> {
         Ok(match number(b)? {
             0 => Self::None,
             1 => Self::Relative(number(b)?),
@@ -123,7 +124,7 @@ pub enum Token<B = Bytes> {
         value: B,
     },
 }
-impl<B: Binary> Token<B> {
+impl<B: Buf> Token<B> {
     /// Decode a complete token without consulting the alias cache.
     pub fn decode(mut b: B) -> Result<Self> {
         let mut read = || number(&mut b).map_err(|_| WireError::MalformedAuthToken);
@@ -181,7 +182,7 @@ parameters! {
 /// Validate the range filters in one structurally decoded parameter block.
 /// A bounded field ending inside a vi64 is a session error, even when an
 /// earlier range was invalid. Each FILL_PARAMETERS has its own set space.
-pub fn validate_filters<B: Binary>(parameters: &[Parameter<B>]) -> Result<()> {
+pub fn validate_filters<B: AsRef<[u8]>>(parameters: &[Parameter<B>]) -> Result<()> {
     use Parameter as P;
     let mut seen = BTreeSet::new();
     let mut invalid = false;
@@ -191,7 +192,7 @@ pub fn validate_filters<B: Binary>(parameters: &[Parameter<B>]) -> Result<()> {
             | P::ObjectIdFilter(raw)
             | P::PriorityFilter(raw)
             | P::ObjectPropertyFilter(raw)
-            | P::TrackPropertyFilter(raw) => raw.clone(),
+            | P::TrackPropertyFilter(raw) => raw.as_ref(),
             P::FillParameters(children) => {
                 match validate_filters(children) {
                     Err(WireError::InvalidFilter) => invalid = true,
@@ -234,64 +235,80 @@ pub fn validate_filters<B: Binary>(parameters: &[Parameter<B>]) -> Result<()> {
 /// Decode a parameter count and that many values, leaving subsequent fields.
 /// This structural pass preserves all token and filter bytes. Run
 /// [`validate_filters`] after checking the enclosing message boundary.
-pub fn decode<B: Binary>(b: &mut B) -> Result<Vec<Parameter<B>>> {
+pub fn decode<B: Buf + SplitTo + AsRef<[u8]>>(b: &mut B) -> Result<Vec<Parameter<B>>> {
     read(b, false)
 }
-fn read<B: Binary>(b: &mut B, fill: bool) -> Result<Vec<Parameter<B>>> {
-    use Parameter as P;
+fn read<B: Buf + SplitTo + AsRef<[u8]>>(b: &mut B, fill: bool) -> Result<Vec<Parameter<B>>> {
     let mut result = Vec::new();
-    let mut id = 0u64;
-    for _ in 0..number(b)? {
-        let delta = number(b)?;
-        id = id
-            .checked_add(delta)
-            .ok_or(WireError::DeltaEncodingOverflow)?;
-        if fill && !matches!(id,10|32..=34|37..=40) {
-            return Err(WireError::InvalidParameter { id });
-        }
-        if delta == 0 && !result.is_empty() && !matches!(id, 3 | 37..=41) {
-            return Err(WireError::DuplicateParameter { id });
-        }
-        result.push(match id {
-            2 => P::ObjectDeliveryTimeout(number(b)?),
-            3 => {
-                let raw = binary(b, u64::MAX)?;
-                Token::decode(raw.clone())?;
-                P::AuthorizationToken(raw)
-            }
-            4 => P::RendezvousTimeout(number(b)?),
-            6 => P::SubgroupDeliveryTimeout(number(b)?),
-            8 => P::Expires(number(b)?),
-            9 => P::LargestObject(Location::read(b)?),
-            10 => P::FillTimeout(number(b)?),
-            17 | 34 | 53 => match (id, byte(b)?) {
-                (17, v @ 0..=1) => P::Paused(v),
-                (34, v @ 1..=2) => P::GroupOrder(v),
-                (53, v @ 0..=1) => P::IncludeProperties(v),
-                _ => return Err(WireError::InvalidParameter { id }),
-            },
-            32 => P::SubscriberPriority(byte(b)?),
-            33 => P::LocationFilter(LocationFilter::read(b)?),
-            35 => P::FillParameters(read(b, true)?),
-            37..=41 => {
-                let raw = binary(b, u64::MAX)?;
-                match id {
-                    37 => P::SubgroupFilter(raw),
-                    38 => P::ObjectIdFilter(raw),
-                    39 => P::PriorityFilter(raw),
-                    40 => P::ObjectPropertyFilter(raw),
-                    _ => P::TrackPropertyFilter(raw),
-                }
-            }
-            50 => P::NewGroupRequest(number(b)?),
-            52 => P::TrackNamespacePrefix(namespace(b)?),
-            54 => P::SubscribeTracksId(number(b)?),
-            _ => return Err(WireError::UnknownParameter { id }),
-        })
+    let mut id = 0;
+    for i in 0..number(b)? {
+        id = parameter_id(id, number(b)?, fill, i == 0)?;
+        result.push(if id == 35 {
+            Parameter::FillParameters(read(b, true)?)
+        } else {
+            parameter_value(b, id)?
+        });
     }
     Ok(result)
 }
-pub(crate) fn write<B: Binary>(
+
+pub(crate) fn parameter_id(previous: u64, delta: u64, fill: bool, first: bool) -> Result<u64> {
+    let id = previous
+        .checked_add(delta)
+        .ok_or(WireError::DeltaEncodingOverflow)?;
+    if fill && !matches!(id,10|32..=34|37..=40) {
+        return Err(WireError::InvalidParameter { id });
+    }
+    if delta == 0 && !first && !matches!(id, 3 | 37..=41) {
+        return Err(WireError::DuplicateParameter { id });
+    }
+    Ok(id)
+}
+
+// FILL_PARAMETERS has its own counted list. All other values have a
+// bounded number of fields regardless of the size of the parameter list.
+pub(crate) fn parameter_value<B: Buf + SplitTo + AsRef<[u8]>>(
+    b: &mut B,
+    id: u64,
+) -> Result<Parameter<B>> {
+    use Parameter as P;
+    Ok(match id {
+        2 => P::ObjectDeliveryTimeout(number(b)?),
+        3 => {
+            let raw = binary(b, u64::MAX)?;
+            Token::decode(raw.as_ref())?;
+            P::AuthorizationToken(raw)
+        }
+        4 => P::RendezvousTimeout(number(b)?),
+        6 => P::SubgroupDeliveryTimeout(number(b)?),
+        8 => P::Expires(number(b)?),
+        9 => P::LargestObject(Location::read(b)?),
+        10 => P::FillTimeout(number(b)?),
+        17 | 34 | 53 => match (id, byte(b)?) {
+            (17, v @ 0..=1) => P::Paused(v),
+            (34, v @ 1..=2) => P::GroupOrder(v),
+            (53, v @ 0..=1) => P::IncludeProperties(v),
+            _ => return Err(WireError::InvalidParameter { id }),
+        },
+        32 => P::SubscriberPriority(byte(b)?),
+        33 => P::LocationFilter(LocationFilter::read(b)?),
+        37..=41 => {
+            let raw = binary(b, u64::MAX)?;
+            match id {
+                37 => P::SubgroupFilter(raw),
+                38 => P::ObjectIdFilter(raw),
+                39 => P::PriorityFilter(raw),
+                40 => P::ObjectPropertyFilter(raw),
+                _ => P::TrackPropertyFilter(raw),
+            }
+        }
+        50 => P::NewGroupRequest(number(b)?),
+        52 => P::TrackNamespacePrefix(namespace(b)?),
+        54 => P::SubscribeTracksId(number(b)?),
+        _ => return Err(WireError::UnknownParameter { id }),
+    })
+}
+pub(crate) fn write<B: AsRef<[u8]>>(
     out: &mut Vec<u8>,
     items: &[Parameter<B>],
     fill: bool,

@@ -35,6 +35,11 @@ impl<I> KvpStream<I> {
     pub fn into_inner(self) -> I {
         self.io.into_inner()
     }
+    // Only a completed Whole header grants a payload loan. The persistent
+    // limit owns payload failures, independently of header poisoning.
+    fn payload(&mut self) -> BoundedPayload<&mut I, u16, &mut PayloadLimit<u16>> {
+        BoundedPayload::borrowing(self.io.get_mut(), &mut self.limit)
+    }
 }
 /// Access family hiding the raw byte cursor from sequence users.
 pub struct Sequence<F>(PhantomData<F>);
@@ -69,10 +74,8 @@ impl<I: ReceiverAccess> ProvideAccess for KvpStream<I> {
 pub struct ValuePayload<S>(S);
 impl<I> ValuePayload<&mut KvpStream<I>> {
     /// Borrow just the remaining payload. Dropping the loan does not rewind it.
-    pub fn borrow_payload(
-        &mut self,
-    ) -> BoundedPayload<&mut Poisonable<I>, u16, &mut PayloadLimit<u16>> {
-        BoundedPayload::borrowing(&mut self.0.io, &mut self.0.limit)
+    pub fn borrow_payload(&mut self) -> BoundedPayload<&mut I, u16, &mut PayloadLimit<u16>> {
+        self.0.payload()
     }
 }
 /// Entry header metadata for the delta and second field, respectively.
@@ -165,7 +168,7 @@ async fn advance<I, F, M, S>(
 ) -> Result<MaybeKeepsIo<Option<DecodedKeyValue<S, M>>>, ReadEntryError<F::Error, F::RemainderError>>
 where
     I: ReceiverAccess<Family = F>,
-    F: Skip<Count = usize, Metadata = M> + AtEnd,
+    F: Skip<Metadata = M> + AtEnd,
     M: Combine,
 {
     let Some(previous) = s.prev_key else {
@@ -183,7 +186,7 @@ async fn read_entry<I, F, M, S>(
 ) -> Result<MaybeKeepsIo<Option<DecodedKeyValue<S, M>>>, ReadEntryError<F::Error, F::RemainderError>>
 where
     I: ReceiverAccess<Family = F>,
-    F: Skip<Count = usize, Metadata = M> + AtEnd,
+    F: Skip<Metadata = M> + AtEnd,
     M: Combine,
 {
     s.limit
@@ -238,13 +241,8 @@ where
     s.prev_key = Some(key);
     Ok(entry)
 }
-impl<
-    'x,
-    's,
-    I: ReceiverAccess<Family = F>,
-    F: Skip<Count = usize, Metadata = M> + AtEnd,
-    M: Combine,
-> DecodeOn<&'x mut &'s mut KvpStream<I>> for Option<DecodedKeyValue<&'s mut KvpStream<I>, M>>
+impl<'x, 's, I: ReceiverAccess<Family = F>, F: Skip<Metadata = M> + AtEnd, M: Combine>
+    DecodeOn<&'x mut &'s mut KvpStream<I>> for Option<DecodedKeyValue<&'s mut KvpStream<I>, M>>
 {
     type Error = ReadEntryError<F::Error, F::RemainderError>;
     type Decoded = MaybeKeepsIo<Self>;
@@ -253,7 +251,7 @@ impl<
         advance::<I, F, M, &'s mut KvpStream<I>>(s)
     }
 }
-impl<'x, I: ReceiverAccess<Family = F>, F: Skip<Count = usize, Metadata = M> + AtEnd, M: Combine>
+impl<'x, I: ReceiverAccess<Family = F>, F: Skip<Metadata = M> + AtEnd, M: Combine>
     DecodeOn<&'x mut KvpStream<I>> for Option<DecodedKeyValue<KvpStream<I>, M>>
 {
     type Error = ReadEntryError<F::Error, F::RemainderError>;
@@ -265,10 +263,8 @@ impl<'x, I: ReceiverAccess<Family = F>, F: Skip<Count = usize, Metadata = M> + A
 }
 impl<I> ValuePayload<KvpStream<I>> {
     /// Borrow the remaining bytes from an owned cursor.
-    pub fn borrow_payload(
-        &mut self,
-    ) -> BoundedPayload<&mut Poisonable<I>, u16, &mut PayloadLimit<u16>> {
-        BoundedPayload::borrowing(&mut self.0.io, &mut self.0.limit)
+    pub fn borrow_payload(&mut self) -> BoundedPayload<&mut I, u16, &mut PayloadLimit<u16>> {
+        self.0.payload()
     }
     /// Recover the cursor. Its next decode will drain any unread bytes.
     pub fn into_stream(self) -> KvpStream<I> {

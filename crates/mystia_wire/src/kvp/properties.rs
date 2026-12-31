@@ -31,7 +31,7 @@ fn validate_values<B>(entries: &[KeyValue<B>]) -> Result<(), WireError> {
 fn mandatory_track(key: u64) -> bool {
     (0x4000..=0x7fff).contains(&key) && !(key - 0x9d).is_multiple_of(0x7f)
 }
-impl<B: Binary> PropertyIndex<B> {
+impl<B: Buf + SplitTo + Clone> PropertyIndex<B> {
     // Messages and datagrams carry the identity needed to handle a malformed
     // track. Preserve that identity only for track-scoped failures.
     pub(crate) fn with_diagnostics(
@@ -115,6 +115,8 @@ impl<B: Binary> PropertyIndex<B> {
             index,
         })
     }
+}
+impl<B> PropertyIndex<B> {
     /// Mandatory track property identifiers across both lists, excluding GREASE.
     pub fn mandatory_keys(&self) -> impl Iterator<Item = u64> + '_ {
         self.index

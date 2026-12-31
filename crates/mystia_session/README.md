@@ -2,7 +2,7 @@
 
 Bidirectional Media over QUIC Transport (`draft-ietf-moq-transport-23`) endpoint session layer over an already negotiated `mystia_transport::Transport`.
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking `draft-ietf-moq-transport-23`. Public APIs may change before stability. Builds in `no_std` environments with `alloc` (opt-in `std` for `MutexSynchronization`), forbids `unsafe` code, and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`, `type_alias_impl_trait`). Also re-exported as `mystia::session` from [`mystia`](https://docs.rs/mystia).
+> **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking `draft-ietf-moq-transport-23`. Public APIs may change before stability. Builds in `no_std` environments with `alloc` (default `std` for `MutexSynchronization`), forbids `unsafe` code, and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`, `type_alias_impl_trait`). Also re-exported as `mystia::session` from [`mystia`](https://docs.rs/mystia).
 
 ## Driving contract and operation model
 

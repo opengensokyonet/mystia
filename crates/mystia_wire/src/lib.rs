@@ -11,8 +11,8 @@
 //!
 //! # Feature flags
 //!
-//! - `std` *(opt-in)*: enables `std` support in `bytes`, `snafu`,
-//!   `nitori_io`, and `nitori_call`.
+//! - `std` *(enabled by default)*: enables `std` support in `bytes`, `snafu`,
+//!   `nitori_io`, `nitori_call`, and `nitori_codec`.
 //!
 //! # Modules and key types
 //!
@@ -32,7 +32,7 @@
 //! - [`error_code`]: typed error code wrappers ([`error_code::SessionCode`],
 //!   [`error_code::RequestCode`], [`error_code::PublishDoneCode`],
 //!   [`error_code::StreamCode`], [`error_code::NamespaceCode`]).
-//! - Root diagnostics: [`Binary`], [`ErrorScope`], and [`WireError`].
+//! - Root diagnostics: [`ErrorScope`] and [`WireError`].
 //!
 //! # Example
 //!
@@ -56,12 +56,14 @@
 #![warn(missing_docs)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod error_code;
 mod fields;
 pub mod kvp;
 pub mod vi64;
-pub use fields::{Binary, ErrorScope, WireError};
+pub use fields::{ErrorScope, WireError};
 pub mod datagram;
 pub mod message;
 pub mod params;

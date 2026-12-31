@@ -13,10 +13,10 @@ Source: [opengensokyonet/mystia](https://github.com/opengensokyonet/mystia).
 | Crate | Purpose | `no_std` |
 | --- | --- | --- |
 | [`mystia`](crates/mystia/README.md) | Thin umbrella crate re-exporting all four protocol subcrates behind Cargo features. | yes (`alloc`) |
-| [`mystia_wire`](crates/mystia_wire/README.md) | MOQT `draft-23` wire format: `vi64` variable-length integers, §8.3 key-value pairs, parameters, control/request messages, subgroup stream headers, datagram headers, and error codes. | yes (`alloc`; opt-in `std`) |
-| [`mystia_transport`](crates/mystia_transport/README.md) | Protocol-neutral stream and datagram session transport traits (`Transport`, `ReceiveStream`, `SendStream`, `ReliableReset`, `StreamCredit`) shared across memory, QUIC, and WebTransport backends. | yes (`alloc`; opt-in `std`) |
-| [`mystia_transport_memory`](crates/mystia_transport_memory/README.md) | Deterministic in-memory peer-to-peer implementation of `mystia_transport` with bounded windows, manual acknowledgement/close control, and fault injection. | yes (`alloc`; opt-in `std`) |
-| [`mystia_session`](crates/mystia_session/README.md) | Bidirectional MOQT `draft-23` endpoint session layer (`Session`, `SessionDriver`, `SessionHandle`, requests, tracks, subgroups, and datagrams) driven by `nitori_driver`. | yes (`alloc`; opt-in `std`) |
+| [`mystia_wire`](crates/mystia_wire/README.md) | MOQT `draft-23` wire format: `vi64` variable-length integers, §8.3 key-value pairs, parameters, control/request messages, subgroup stream headers, datagram headers, and error codes. | yes (`alloc`; default `std`) |
+| [`mystia_transport`](crates/mystia_transport/README.md) | Protocol-neutral stream and datagram session transport traits (`Transport`, `ReceiveStream`, `SendStream`, `ReliableReset`, `StreamCredit`) shared across memory, QUIC, and WebTransport backends. | yes (`alloc`; default `std`) |
+| [`mystia_transport_memory`](crates/mystia_transport_memory/README.md) | Deterministic in-memory peer-to-peer implementation of `mystia_transport` with bounded windows, manual acknowledgement/close control, and fault injection. | yes (`alloc`; default `std`) |
+| [`mystia_session`](crates/mystia_session/README.md) | Bidirectional MOQT `draft-23` endpoint session layer (`Session`, `SessionDriver`, `SessionHandle`, requests, tracks, subgroups, and datagrams) driven by `nitori_driver`. | yes (`alloc`; default `std`) |
 
 ### Choosing between `mystia` and individual crates
 
@@ -25,7 +25,7 @@ Source: [opengensokyonet/mystia](https://github.com/opengensokyonet/mystia).
 
 ## Installation
 
-Default `no_std + alloc` features (`wire`, `transport`, `session`):
+The default features are `std`, `wire`, `transport`, and `session`. For `no_std + alloc`, set `default-features = false` and select modules explicitly, for example `features = ["session"]`.
 
 ```toml
 [dependencies]
@@ -261,7 +261,7 @@ Run the full repository verification script from the repository root:
 scripts/check.sh
 ```
 
-`scripts/check.sh` verifies dependency pins against `Cargo.toml` and `Cargo.lock`, runs `cargo fmt --all --check`, Clippy (default and all features), unit/integration tests and doctests (default and all features), documentation generation with `-D warnings`, and `x86_64-unknown-none` `no_std` builds and lints (including `mystia --features transport-memory`). Cargo honors standard environment variables such as `CARGO_NET_OFFLINE`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, and `CARGO_TARGET_DIR`.
+`scripts/check.sh` verifies dependency pins against `Cargo.toml` and `Cargo.lock`, runs `cargo fmt --all --check`, Clippy (default and all features), unit/integration tests and doctests (default and all features), documentation generation with `-D warnings`, and `x86_64-unknown-none` `no_std` builds and lints (including `mystia --no-default-features --features transport-memory`). Cargo honors standard environment variables such as `CARGO_NET_OFFLINE`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, and `CARGO_TARGET_DIR`.
 
 ## License
 

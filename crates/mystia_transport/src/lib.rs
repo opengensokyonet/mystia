@@ -13,8 +13,8 @@
 //!
 //! # Feature flags
 //!
-//! - `std` *(opt-in)*: enables `std` support in `bytes`, `snafu`, and
-//!   `nitori_io`.
+//! - `std` *(enabled by default)*: enables `std` support in `bytes`, `snafu`,
+//!   `nitori_call`, and `nitori_io`.
 //!
 //! # Core traits and types
 //!
@@ -35,6 +35,8 @@
 #![warn(missing_docs)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 use bytes::Bytes;
 use core::error::Error;
@@ -118,11 +120,8 @@ pub enum CommittedEnd {
 }
 /// Incoming byte stream. A failed read preserves its peer signal or original cause.
 pub trait ReceiveStream:
-    Receiver<
-        Family: Read<Error = Self::ReadError, Metadata = ()>
-                    + ReadChunk<Chunk = Bytes>
-                    + Skip<Count = usize>,
-    > + Unpin
+    Receiver<Family: Read<Error = Self::ReadError, Metadata = ()> + ReadChunk<Chunk = Bytes> + Skip>
+    + Unpin
     + 'static
 {
     /// Source diagnostics including reset codes.

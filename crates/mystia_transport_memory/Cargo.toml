@@ -13,8 +13,8 @@ readme = "README.md"
 all-features = true
 
 [features]
-default = []
-std = ["bytes/std", "snafu/std", "nitori_io/std", "nitori_sync/std", "mystia_transport/std"]
+default = ["std"]
+std = ["bytes/std", "snafu/std", "nitori_io/std", "nitori_call/std", "nitori_sync/std", "mystia_transport/std"]
 
 [dependencies]
 bytes.workspace = true

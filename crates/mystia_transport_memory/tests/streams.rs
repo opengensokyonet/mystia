@@ -326,6 +326,22 @@ fn read_bytes<Z: nitori_sync::Synchronization>(rx: &mut MemoryReceive<Z>, limit:
 }
 
 #[test]
+fn skip_respects_zero_and_full_width_requests() {
+    let Pair { first, second } = pair::<RefCellSynchronization>(Config::default());
+    let mut tx = ready(first.open_unidirectional()).unwrap();
+    let mut rx = ready(second.accept_unidirectional()).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(write_bytes(&mut tx, b"abc", Waker::noop()), Poll::Ready(3));
+    tx.finish().unwrap();
+    for (maximum, expected) in [(0, Some(0)), (1, Some(1)), (usize::MAX, Some(2)), (1, None)] {
+        let Poll::Ready(Ok(skipped)) = Pin::new(&mut rx).poll_skip(&mut cx, maximum) else {
+            panic!("buffered data and FIN must be immediately available")
+        };
+        assert_eq!(skipped, expected);
+    }
+}
+
+#[test]
 fn unaccepted_streams_share_directional_byte_credit() {
     let Pair {
         first: a,

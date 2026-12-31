@@ -32,11 +32,11 @@ pub enum SequenceError {
 ///
 /// Shared and consuming iteration must yield the same keys in the same
 /// order with identical encoded lengths, including after interior mutations.
-/// Encoding relies on that order without rechecking it. If it changes,
-/// the cached length may be wrong and the output may be invalid.
-/// A borrowed slice
-/// works for borrowable bytes. Pass an owned container for non-cloneable
-/// streaming chunks. An ordered set deduplicates according to its ordering
+/// Encoding asserts that successive keys still admit an unsigned delta.
+/// Other changes can invalidate the cached length or the encoded output.
+///
+/// A borrowed slice works for borrowable bytes. Pass an owned container
+/// for non-cloneable streaming chunks. An ordered set deduplicates according to its ordering
 /// and may lose repeatable properties.
 pub struct KvpPayload<L: Registry, C> {
     values: C,
@@ -178,7 +178,7 @@ where
                 };
                 // Construction checked order. A contract violation must not
                 // turn a decreasing key into a valid smaller delta.
-                let delta = key.wrapping_sub(prev);
+                let delta = key.checked_sub(prev).expect("validated KVP order changed");
                 for v in [delta, field] {
                     VarInt(v)
                         .encode_into(&mut *io)
