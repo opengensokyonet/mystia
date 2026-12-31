@@ -1,4 +1,34 @@
-//! Protocol-neutral stream and datagram session transport traits.
+//! Protocol-neutral stream and datagram session transport traits for Media
+//! over QUIC Transport (`mystia`).
+//!
+//! **Early preview (`0.1.0-alpha.1`):** Experimental API that may change
+//! before stability. Also re-exported as `mystia::transport` from the
+//! [`mystia`](https://docs.rs/mystia) umbrella crate.
+//!
+//! This crate builds in `no_std` environments with `alloc` and forbids
+//! `unsafe` code. It enables no nightly language features of its own, keeping
+//! trait definitions minimal, though consumer builds still require nightly
+//! Rust (`nightly-2026-12-22`) through its transitive `nitori_call` and
+//! `nitori_io` dependencies.
+//!
+//! # Feature flags
+//!
+//! - `std` *(opt-in)*: enables `std` support in `bytes`, `snafu`, and
+//!   `nitori_io`.
+//!
+//! # Core traits and types
+//!
+//! - [`Transport`]: cloneable session handle for opening and accepting
+//!   unidirectional and bidirectional streams, sending and receiving
+//!   datagrams, querying [`DatagramLimits`], and driving graceful or abrupt
+//!   shutdown ([`CloseState`], [`SessionEnd`]).
+//! - [`StreamCredit`]: optional extension trait to inspect or wait for
+//!   stream-opening credit by [`StreamDirection`].
+//! - [`ReceiveStream`], [`SendStream`], [`ReliableReset`], and
+//!   [`BidirectionalStream`]: stream halves built on `nitori_call::Receiver`
+//!   and `nitori_io` byte operations, preserving peer reset/stop codes via
+//!   [`Observation`] and terminal acknowledgement via [`CommittedEnd`].
+//! - Datagram diagnostics: [`DatagramLimitsError`] and [`DatagramErrorKind`].
 
 #![no_std]
 #![forbid(unsafe_code)]

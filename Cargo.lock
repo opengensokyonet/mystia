@@ -38,8 +38,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "mystia"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "mystia_session",
+ "mystia_transport",
+ "mystia_transport_memory",
+ "mystia_wire",
+]
+
+[[package]]
 name = "mystia_session"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "mystia_transport",
@@ -52,36 +62,36 @@ dependencies = [
  "nitori_driver_timer",
  "nitori_hetero",
  "nitori_io",
+ "nitori_snafu",
  "nitori_sync",
  "pin-project-lite",
- "snafu",
 ]
 
 [[package]]
 name = "mystia_transport"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "nitori_call",
  "nitori_io",
- "snafu",
+ "nitori_snafu",
 ]
 
 [[package]]
 name = "mystia_transport_memory"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "mystia_transport",
  "nitori_call",
  "nitori_io",
+ "nitori_snafu",
  "nitori_sync",
- "snafu",
 ]
 
 [[package]]
 name = "mystia_wire"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "nitori_bytes",
@@ -89,23 +99,25 @@ dependencies = [
  "nitori_codec",
  "nitori_hetero",
  "nitori_io",
+ "nitori_snafu",
  "nitori_tlv",
- "snafu",
 ]
 
 [[package]]
 name = "nitori_bytes"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b74b7bd898ef179fb17cad7d09cd13f65e5179539b076f7907a8efb5bbd3d8f"
 dependencies = [
  "bytes",
- "snafu",
+ "nitori_snafu",
 ]
 
 [[package]]
 name = "nitori_call"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7138fce61f3f75d56bd9c46481bf0d3d2288d2bf0c08c953300bf3c637659637"
 dependencies = [
  "bytes",
  "futures-core",
@@ -116,8 +128,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_call_macros"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d0f40728e9e49be3fa4139b9a1b96a212dc1a2c54751f568c74156803f7e853"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -126,39 +139,43 @@ dependencies = [
 
 [[package]]
 name = "nitori_clock"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "431616b45992da6511fc3a37d4e62ea8a1885c5f954e64f5694e3a142ef3ec41"
 
 [[package]]
 name = "nitori_codec"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81fa1a20f94abf3a54ede4a96a58a28503d704e6b9bb2fd67cc0103cc47ae7a2"
 dependencies = [
  "bytes",
  "nitori_call",
  "nitori_call_macros",
  "nitori_io",
+ "nitori_snafu",
  "pin-project-lite",
- "snafu",
 ]
 
 [[package]]
 name = "nitori_driver"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec180b88b7ee269eb4c32a50302cb4f996cb87b99ff2084edba787935278c6ca"
 dependencies = [
  "futures-util",
  "nitori_call",
  "nitori_clock",
  "nitori_driver_macros",
  "nitori_hetero",
- "snafu",
+ "nitori_snafu",
 ]
 
 [[package]]
 name = "nitori_driver_macros"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27fe90cfb35becabc281229371d033d3f0fbc4af17220a75c79d3c314ef14d28"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -167,8 +184,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_driver_timer"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db74a01d099a72d93f05f37144a3e59456d21d2777b0ad90d657781f104f3783"
 dependencies = [
  "nitori_call",
  "nitori_clock",
@@ -177,35 +195,60 @@ dependencies = [
 
 [[package]]
 name = "nitori_hetero"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa56beae20a020bc662e9f972fc6781fbcb58e43cf5cdc7a9349b5a479bd1972"
 
 [[package]]
 name = "nitori_io"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704c04052f8fafd5405c342ecda84ccd7396362151c11f2d7ec27a137164122e"
 dependencies = [
  "bytes",
  "nitori_call",
+ "nitori_snafu",
  "pin-project-lite",
- "snafu",
+]
+
+[[package]]
+name = "nitori_snafu"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64ca7496ae6467f1d84102ef193d0a46bd52904a2947bbcf21d53351207064a3"
+dependencies = [
+ "nitori_snafu_derive",
+]
+
+[[package]]
+name = "nitori_snafu_derive"
+version = "0.1.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b86be44f29c5c3f0cd347e56fb6450a0a27517aaf95c4db0c86286dc868c886"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
 name = "nitori_sync"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47691a1cf6b15f6964087ad766acf662084c180915d11683597c0648296331a4"
 
 [[package]]
 name = "nitori_tlv"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c012bbd85fd7d42a7cde3cebda727a7a4b983d29da3d9a6f45ca15a827719bd"
 dependencies = [
  "nitori_call",
  "nitori_codec",
  "nitori_hetero",
  "nitori_io",
- "snafu",
+ "nitori_snafu",
 ]
 
 [[package]]
@@ -230,25 +273,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
-]
-
-[[package]]
-name = "snafu"
-version = "0.9.2"
-source = "git+https://github.com/opengensokyonet/snafu?rev=e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520#e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520"
-dependencies = [
- "snafu-derive",
-]
-
-[[package]]
-name = "snafu-derive"
-version = "0.9.2"
-source = "git+https://github.com/opengensokyonet/snafu?rev=e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520#e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn",
 ]
 
 [[package]]

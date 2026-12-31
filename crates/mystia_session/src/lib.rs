@@ -1,24 +1,168 @@
-//! Bidirectional moqt-23 endpoint over an already negotiated transport.
+//! Bidirectional Media over QUIC Transport (`draft-ietf-moq-transport-23`)
+//! endpoint session layer over an already negotiated [`mystia_transport::Transport`].
 //!
-//! Drive the returned future concurrently with application operations and
-//! the transport. Each side needs its own control stream. For a per-stream
-//! window W and receive credits U (uni), B (peer bidi), L (local bidi),
-//! reserve (U + B + L) * W bytes per direction before granting credit.
-//! Include unclassified streams and any additional carrier streams. This
-//! conservative bound leaves one whole window per stream even if all others
-//! stall. With equal windows the minimum for one byte of progress on any
-//! one stream is (U + B + L - 1) * W + 1. See the small-window test.
+//! **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking
+//! `draft-ietf-moq-transport-23`. Public APIs may change before stability.
+//! Requires nightly Rust (`impl_trait_in_assoc_type` and
+//! `type_alias_impl_trait`). Also re-exported as `mystia::session` from the
+//! [`mystia`](https://docs.rs/mystia) umbrella crate.
 //!
-//! Applications own authorization, scheduling and matching shared aliases
-//! to subscriptions. The session delivers each physical stream once.
-//! With default features the shared state uses local RefCell synchronization.
-//! The std feature selects mutex synchronization. The transport and clock
-//! still determine whether the resulting handles can cross threads.
+//! This crate builds in `no_std` environments with `alloc` and forbids
+//! `unsafe` code.
 //!
+//! # Feature flags
+//!
+//! - `std` *(opt-in)*: sets [`SyncMode`] to `nitori_sync::MutexSynchronization`
+//!   (instead of `RefCellSynchronization`) and forwards `std` to `nitori_*`,
+//!   `mystia_wire`, and `mystia_transport`. The transport and clock still
+//!   determine whether the resulting handles are `Send`.
+//!
+//! # Key items
+//!
+//! - Starting and driving a session: [`Session::new`],
+//!   [`Session::with_synchronization`], [`SessionPair`], [`SessionDriver`],
+//!   [`SessionHandle`], [`Config`], and [`Role`].
+//! - Requests and tracks: [`Request`], [`RequestId`], [`Track`],
+//!   [`TrackAlias`], and [`Event`].
+//! - Subgroup data streams: [`SubgroupReader`], [`SubgroupWriter`],
+//!   [`ObjectPayload`], [`ObjectPayloadSink`], [`StreamView`], [`Delivery`],
+//!   and [`DeliveryReport`].
+//! - Errors and diagnostics: [`StartError`], [`SetupError`],
+//!   [`SessionError`], [`ProtocolError`], [`TransportError`], and
+//!   [`FailureId`].
+//!
+//! # Driving and flow-control sizing
+//!
+//! Drive the returned [`SessionDriver`] concurrently with application
+//! operations on [`SessionHandle`] and the underlying transport. Each side
+//! needs its own control stream. For a per-stream window `W` and receive
+//! credits `U` (unidirectional), `B` (peer bidirectional), and `L` (local
+//! bidirectional), reserve `(U + B + L) * W` bytes per direction before
+//! granting credit, including unclassified streams and any additional
+//! carrier streams. This conservative bound leaves one whole window per
+//! stream even if all others stall; with equal windows the minimum for one
+//! byte of progress on any one stream is `(U + B + L - 1) * W + 1`.
+//!
+//! Applications own authorization, scheduling, and matching shared track
+//! aliases to subscriptions; the session delivers each physical stream once.
 //! The embedding transport authenticates the negotiated version. Admission
-//! of incoming requests and updates is explicit. Use the request handle to
-//! accept or reject after checking credentials, and keep it alive for the
-//! duration of the request. No application callback runs under a session lock.
+//! of incoming requests and updates is explicit: use the [`Request`] handle
+//! to accept or reject after checking credentials, and keep it alive for
+//! the duration of the request. No application callback runs under a
+//! session lock.
+//!
+//! # Example
+//!
+//! **Runnable example** (requires `mystia_session` and `mystia_transport_memory`
+//! with `features = ["std"]`, `mystia_transport`, `mystia_wire`, `bytes = "1"`,
+//! `nitori_clock_tokio = "0.1.0-alpha.2"`, and
+//! `tokio = { version = "1", features = ["macros", "rt", "time"] }`) —
+//! establishing a bidirectional MOQT `draft-23` session, polling both
+//! `SessionDriver` futures concurrently with a `SUBSCRIBE` + subgroup object
+//! exchange, and closing cleanly (see `crates/mystia_session/tests/session.rs`
+//! for the full deterministic test harness):
+//!
+//! ```rust,ignore
+//! use bytes::Bytes;
+//! use mystia_session::{Config, Event, Role, Session, Track};
+//! use mystia_transport::SessionEnd;
+//! use mystia_transport_memory::{Config as MemoryConfig, Pair, pair};
+//! use mystia_wire::{
+//!     error_code::SessionCode,
+//!     kvp::{CoreProperties, PropertyIndex, Scope},
+//!     message::Message,
+//!     stream::{ObjectHead, ObjectStatus, SubgroupHeader, SubgroupId},
+//! };
+//! use nitori_clock_tokio::TokioClock;
+//!
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let Pair { first, second } = pair(MemoryConfig::default());
+//!     let clock = TokioClock;
+//!
+//!     let (client_driver, client) = Session::new(
+//!         first,
+//!         clock,
+//!         Config {
+//!             role: Role::Client,
+//!             ..Default::default()
+//!         },
+//!     )?;
+//!     let (server_driver, server) = Session::new(
+//!         second,
+//!         clock,
+//!         Config {
+//!             role: Role::Server,
+//!             ..Default::default()
+//!         },
+//!     )?;
+//!
+//!     let track = Track {
+//!         namespace: vec![Bytes::from_static(b"live")],
+//!         name: Bytes::from_static(b"sound"),
+//!     };
+//!
+//!     let (client_end, server_end, app_result) = tokio::join!(client_driver, server_driver, async {
+//!         let result: Result<(), Box<dyn std::error::Error>> = async {
+//!             let _ = tokio::try_join!(client.peer_setup(), server.peer_setup())?;
+//!
+//!             let mut sub = client.subscribe(track.clone(), vec![]).await?;
+//!             let publisher = server.accept_request().await?;
+//!             publisher.accept()?;
+//!             assert!(matches!(
+//!                 sub.next().await?,
+//!                 Some(Event::Message(Message::SubscribeOk { .. }))
+//!             ));
+//!
+//!             let mut writer = publisher
+//!                 .open_subgroup(SubgroupHeader {
+//!                     track_alias: publisher.alias().expect("assigned on accept").get(),
+//!                     group_id: 17,
+//!                     subgroup_id: SubgroupId::FirstObject,
+//!                     priority: Some(25),
+//!                     properties: true,
+//!                     end_of_group: false,
+//!                     first_object: true,
+//!                 })
+//!                 .await?;
+//!             writer
+//!                 .object(
+//!                     ObjectHead {
+//!                         object_id: 7,
+//!                         length: 5,
+//!                         properties: PropertyIndex::new::<CoreProperties>(vec![], Scope::Object)?,
+//!                         status: ObjectStatus::Normal,
+//!                     },
+//!                     Bytes::from_static(b"hello"),
+//!                 )
+//!                 .await?;
+//!             writer.finish()?;
+//!
+//!             let mut reader = client.accept_subgroup().await?;
+//!             assert_eq!(reader.track(), &track);
+//!             let obj = reader.next().await?.expect("object");
+//!             assert_eq!(obj.collect(5).await?, Bytes::from_static(b"hello"));
+//!             Ok(())
+//!         }
+//!         .await;
+//!
+//!         let code = if result.is_ok() {
+//!             SessionCode::NO_ERROR
+//!         } else {
+//!             SessionCode::INTERNAL_ERROR
+//!         };
+//!         let close_result = client.close(code, Bytes::new()).await;
+//!         result?;
+//!         close_result?;
+//!         Ok::<(), Box<dyn std::error::Error>>(())
+//!     });
+//!
+//!     app_result?;
+//!     assert!(matches!(client_end, SessionEnd::Local));
+//!     assert!(matches!(server_end, SessionEnd::Peer { .. }));
+//!     Ok(())
+//! }
+//! ```
 #![no_std]
 #![feature(impl_trait_in_assoc_type, type_alias_impl_trait)]
 #![forbid(unsafe_code)]

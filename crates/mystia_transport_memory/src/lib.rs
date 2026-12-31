@@ -1,16 +1,61 @@
-//! Deterministic in-memory implementation of `mystia_transport`.
+//! Deterministic in-memory peer-to-peer implementation of [`mystia_transport`]
+//! with bounded flow-control windows and fault injection.
+//!
+//! **Early preview (`0.1.0-alpha.1`):** Experimental API that may change
+//! before stability. Requires nightly Rust (`impl_trait_in_assoc_type`).
+//! Also re-exported as `mystia::transport_memory` from the
+//! [`mystia`](https://docs.rs/mystia) umbrella crate when the
+//! `transport-memory` feature is enabled.
+//!
+//! This crate builds in `no_std` environments with `alloc` and forbids
+//! `unsafe` code.
+//!
+//! # Feature flags
+//!
+//! - `std` *(opt-in)*: backs shared endpoint state with `Arc<Mutex<_>>` for
+//!   cross-thread use instead of single-threaded `Rc<RefCell<_>>`, and
+//!   enables `std` on `bytes`, `snafu`, `nitori_io`, `nitori_sync`, and
+//!   `mystia_transport`.
+//!
+//! # Key items
+//!
+//! - Construction and configuration: [`pair`], [`Pair`], and [`Config`]
+//!   (stream credit limits, per-stream and optional connection byte windows,
+//!   fragment size, manual acknowledgement/close stepping, reliable reset,
+//!   and datagram budgets).
+//! - Transport and stream handles: [`MemoryTransport`], [`MemoryReceive`],
+//!   [`MemorySend`], and [`MemoryDatagrams`].
+//! - Fault injection and diagnostics: [`PeerCode`], [`MemoryError`],
+//!   [`CloseError`], plus injection and stepping methods on
+//!   [`MemoryTransport`] (`fail_next_finish`, `fail_next_reset`,
+//!   `fail_next_ack`, `reverse_streams`, `inject_failure`,
+//!   `inject_peer_close`, `advance_close`, `acknowledge`).
+//!
+//! # Concurrency and backpressure contract
 //!
 //! Use one handle per pending item poll. Raw byte and item polls retain at
-//! most one waker per handle until replacement, notification or handle drop.
-//! Future-based operations have independent registrations withdrawn on drop.
-//! No external wake, waker replacement destructor or buffer callback runs
-//! under the shared borrow. External destructors and wake implementations
-//! are expected to complete without panicking.
+//! most one waker per handle until replacement, notification, or handle
+//! drop. Future-based operations register independent waiters withdrawn on
+//! drop. No external wake, waker replacement destructor, or buffer callback
+//! runs under the shared borrow; external destructors and wake
+//! implementations are expected to complete without panicking.
 //!
 //! A full stream window stalls writes. Stream slots bound fixed overhead
 //! independently of the buffered byte count. A full datagram queue refuses
-//! the new item without taking it. Only local callers can create additional waiters.
-//! Close explicitly before dropping the last endpoint if its peer is waiting.
+//! the new item without taking it. Only local callers can create additional
+//! waiters. Close explicitly before dropping the last endpoint if its peer
+//! is waiting.
+//!
+//! # Example
+//!
+//! ```
+//! use mystia_transport::{CloseState, Transport};
+//! use mystia_transport_memory::{Config, Pair, pair};
+//!
+//! let Pair { first, second } = pair(Config::default());
+//! assert_eq!(first.close_state(), CloseState::Open);
+//! assert_eq!(second.close_state(), CloseState::Open);
+//! ```
 
 #![no_std]
 #![feature(impl_trait_in_assoc_type)]
