@@ -70,7 +70,9 @@ impl<B: Buf + SplitTo + Clone> Message<B> {
         });
         let raw = redirects.next().ok_or(WireError::MissingRedirect)?;
         if redirects.next().is_some() {
-            return Err(SequenceError::Duplicate { key: 1 }.into());
+            return Err(WireError::Sequence {
+                source: SequenceError::Duplicate { key: 1 },
+            });
         }
         Redirect::decode(raw.clone()).map(Some)
     }

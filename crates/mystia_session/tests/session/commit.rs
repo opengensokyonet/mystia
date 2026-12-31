@@ -18,7 +18,7 @@ fn new_driver_registration_receives_the_next_wake() {
     assert_eq!(b.0.load(Ordering::SeqCst), 1);
     p.a.wake = b;
     p.a.pump();
-    ready(p.a.h.accept_request()).unwrap();
+    drop(ready(p.a.h.accept_request()).unwrap());
 }
 #[test]
 fn dependent_notify_follows_update_response() {
@@ -51,7 +51,11 @@ fn dependent_notify_follows_update_response() {
         );
         assert!(matches!(
             ready(tx.send_datagram(packet(tx.alias().unwrap().get()))),
-            Err(SessionError::NotPublishing | SessionError::OutsideRange)
+            Err(DatagramError::NotPublishing {
+                source: NotPublishingError
+            } | DatagramError::OutsideRange {
+                source: OutsideRangeError
+            })
         ))
     }
 }
@@ -75,7 +79,12 @@ fn queued_packet_must_respect_committed_end() {
             assert!(once(&mut c).is_pending());
             p.pump();
             assert_eq!(ready(a), Ok(()));
-            assert_eq!(ready(c), Err(SessionError::MalformedTrack));
+            assert_eq!(
+                ready(c),
+                Err(DatagramError::Track {
+                    source: TrackError::MalformedTrack
+                })
+            );
             assert_eq!(ready(p.a.h.receive_datagram()), Ok(end));
             assert!(once(p.a.h.receive_datagram()).is_pending())
         }
@@ -120,7 +129,9 @@ fn long_track_reuses_history_while_preserving_recent_conflicts() {
         }
         assert_eq!(
             ready(tx.send_datagram(d)),
-            Err(SessionError::MalformedTrack)
+            Err(DatagramError::Track {
+                source: TrackError::MalformedTrack
+            })
         )
     }
 }
@@ -152,24 +163,35 @@ fn filter_change_rechecks_unwritten_and_partial_heads() {
                         group: 17,
                         object: 0
                     })]),
-                    Err(SessionError::StaleLargest { .. })
+                    Err(NotificationError::StaleLargest { .. })
                 ))
             }
             tx.accept().unwrap();
             p.pump();
             if extra == 0 {
-                assert!(matches!(ready(f), Err(SessionError::OutsideRange)))
+                assert!(matches!(
+                    ready(f),
+                    Err(ObjectWriteError::Write {
+                        source: WriteError::OutsideRange {
+                            source: OutsideRangeError
+                        }
+                    })
+                ))
             } else {
                 assert!(matches!(
                     ready(f),
-                    Err(SessionError::Stream {
-                        code: StreamCode::CANCELLED
+                    Err(ObjectWriteError::Write {
+                        source: WriteError::Stream {
+                            source: StreamError {
+                                code: StreamCode::CANCELLED
+                            }
+                        }
                     })
                 ))
             }
         }
         if extra == 0 {
-            ready(w.begin(head(2, 1))).unwrap();
+            drop(ready(w.begin(head(2, 1))).unwrap());
         }
     }
 }
@@ -209,10 +231,14 @@ fn ack_failure_is_addressed_by_delivery_report() {
         panic!("expected acknowledgement failure")
     };
     assert!(matches!(
-        p.b.h.take_failure(&key),
-        Some(TransportError::Ack(mem::MemoryError::AckFailed))
+        key.as_ref(),
+        TransportError::Ack(mem::MemoryError::AckFailed)
     ));
-    assert!(p.b.h.take_failure(&key).is_none())
+    assert!(
+        core::error::Error::source(&key)
+            .unwrap()
+            .is::<mem::MemoryError>()
+    )
 }
 #[test]
 fn close_failure_is_preserved_even_if_end_also_ready() {
@@ -229,11 +255,11 @@ fn close_failure_is_preserved_even_if_end_also_ready() {
     p.a.pump();
     p.a.io.inject_failure().unwrap();
     p.a.pump();
-    let Err(SessionError::CloseFailed { failure }) = ready(closing) else {
+    let Err(CloseError::CloseFailed { source: failure }) = ready(closing) else {
         panic!("missing close failure")
     };
     assert!(
-        matches!(h.take_failure(&failure),Some(TransportError::Close(source)) if matches!(*source,mem::MemoryError::Closed{source:mem::CloseError::InjectedFailure}))
+        matches!(failure.as_ref(),TransportError::Close(source) if matches!(**source,mem::MemoryError::Closed{source:mem::CloseError::InjectedFailure}))
     )
 }
 #[test]
@@ -256,7 +282,12 @@ fn retrieve_two_datagram_failures_in_reverse_order() {
         let mut f = pin!(tx.send_datagram(packet(0)));
         assert!(once(&mut f).is_pending());
         p.pump();
-        let Err(SessionError::DatagramSend { failure, kind, .. }) = ready(f) else {
+        let Err(DatagramError::DatagramSend {
+            source: failure,
+            kind,
+            ..
+        }) = ready(f)
+        else {
             panic!("missing send error")
         };
         results.push((kind, failure))
@@ -264,16 +295,12 @@ fn retrieve_two_datagram_failures_in_reverse_order() {
     assert_eq!(results[1].0, DatagramErrorKind::QueueFull);
     assert_eq!(results[0].0, DatagramErrorKind::TooLarge);
     assert!(matches!(
-        p.b.h.take_failure(&results[1].1),
-        Some(TransportError::Datagram(mem::MemoryError::QueueFull {
-            available: 1
-        }))
+        results[1].1.as_ref(),
+        TransportError::Datagram(mem::MemoryError::QueueFull { available: 1 })
     ));
     assert!(matches!(
-        p.b.h.take_failure(&results[0].1),
-        Some(TransportError::Datagram(mem::MemoryError::TooLarge {
-            limit: 1
-        }))
+        results[0].1.as_ref(),
+        TransportError::Datagram(mem::MemoryError::TooLarge { limit: 1 })
     ))
 }
 #[test]
@@ -350,7 +377,7 @@ fn reset_allows_a_continuation_without_first_object() {
 
 // The peer's datagram wake runs inside the transport's send poll.
 // Keep the future alive across this reentrant callback.
-type Sending = Pin<Box<dyn Future<Output = SessionResult<Io, RefCellSynchronization, ()>>>>;
+type Sending = Pin<Box<dyn Future<Output = Result<(), DatagramError<SharedTransportError<Io>>>>>>;
 thread_local! {
     static SENDING: std::cell::RefCell<Option<(Handle,Sending)>> = const { std::cell::RefCell::new(None) };
 }
@@ -420,7 +447,7 @@ fn publisher_proposal_is_not_notification_authority() {
     ));
     assert_eq!(
         tx.notify(vec![narrower()]),
-        Err(SessionError::NotificationDenied)
+        Err(NotificationError::NotificationDenied)
     );
     p.pump();
     assert!(once(sub.next()).is_pending());
@@ -467,10 +494,18 @@ fn publisher_update_ok_revokes_blocked_objects_without_credit() {
         assert_eq!(
             ready(f),
             Err(if extra == 0 {
-                SessionError::OutsideRange
+                ObjectWriteError::Write {
+                    source: WriteError::OutsideRange {
+                        source: OutsideRangeError,
+                    },
+                }
             } else {
-                SessionError::Stream {
-                    code: StreamCode::CANCELLED,
+                ObjectWriteError::Write {
+                    source: WriteError::Stream {
+                        source: StreamError {
+                            code: StreamCode::CANCELLED,
+                        },
+                    },
                 }
             })
         );
@@ -515,7 +550,9 @@ fn active_payload_keeps_delivery_mode_in_both_directions() {
     }
     assert_eq!(
         ready(tx.send_datagram(at(0, 17, 1))),
-        Err(SessionError::MalformedTrack)
+        Err(DatagramError::Track {
+            source: TrackError::MalformedTrack
+        })
     );
     protocol::inject_packet(&p.b.io, at(0, 17, 1).encode().unwrap().into());
     p.pump();
@@ -546,7 +583,9 @@ fn explicit_largest_anchors_filters_and_following_responses() {
         );
         assert_eq!(
             ready(tx.send_datagram(at(0, group, object))),
-            Err(SessionError::OutsideRange)
+            Err(DatagramError::OutsideRange {
+                source: OutsideRangeError
+            })
         );
         let old = P::LargestObject(Location {
             group: 10,
@@ -554,7 +593,7 @@ fn explicit_largest_anchors_filters_and_following_responses() {
         });
         assert!(matches!(
             tx.notify(vec![old.clone()]),
-            Err(SessionError::StaleLargest { .. })
+            Err(NotificationError::StaleLargest { .. })
         ));
         tx.notify(vec![]).unwrap();
         p.pump();
@@ -569,7 +608,7 @@ fn explicit_largest_anchors_filters_and_following_responses() {
         ready(tx.next()).unwrap();
         assert!(matches!(
             tx.respond(vec![old], track_props()),
-            Err(SessionError::StaleLargest { .. })
+            Err(ResponseError::StaleLargest { .. })
         ));
         tx.accept().unwrap();
         p.pump();
@@ -601,18 +640,22 @@ fn finish_error_is_preserved_and_reset_is_required() {
         if refuse {
             p.b.io.fail_next_reset();
         }
-        let Err(SessionError::WriteFailed { failure }) = w.finish() else {
+        let Err(WriteError::WriteFailed { source: failure }) = w.finish() else {
             panic!("lost FIN failure")
         };
         assert!(matches!(
-            p.b.h.take_failure(&failure),
-            Some(TransportError::Write(mem::MemoryError::FinishRefused))
+            failure.as_ref(),
+            TransportError::Write(mem::MemoryError::FinishRefused)
         ));
         if refuse {
             assert_eq!(p.b.h.end(), Some(SessionCode::INTERNAL_ERROR));
             assert_eq!(
                 tx.publish_done(PublishDoneCode::TRACK_ENDED),
-                Err(SessionError::Closed)
+                Err(PublishDoneError::Admission {
+                    source: AdmissionError::Closed {
+                        source: ClosedError
+                    }
+                })
             );
             assert!(matches!(
                 p.b.h.take_driver_failure(),
@@ -621,8 +664,11 @@ fn finish_error_is_preserved_and_reset_is_required() {
         } else {
             assert!(matches!(
                 ready(rx.next()),
-                Err(SessionError::Stream {
-                    code: StreamCode::CANCELLED
+                Err(ObjectHeadError::Read {
+                    source: ReadError::PeerReset {
+                        code: StreamCode::CANCELLED,
+                        ..
+                    }
                 })
             ));
             tx.publish_done(PublishDoneCode::TRACK_ENDED).unwrap();
@@ -656,7 +702,11 @@ fn continuation_on_a_new_subscription_checks_original_first_object() {
     let mut resumed = ready(two.open_subgroup(h)).unwrap();
     assert_eq!(
         ready(resumed.object(head(2, 1), b(b"x"))),
-        Err(SessionError::MalformedTrack)
+        Err(ObjectWriteError::Write {
+            source: WriteError::Track {
+                source: TrackError::MalformedTrack
+            }
+        })
     );
     ready(resumed.object(head(3, 1), b(b"y"))).unwrap();
     resumed.finish().unwrap();
@@ -681,20 +731,39 @@ fn close_wait_limit_does_not_commit_and_committed_close_stops_admission() {
         assert!(once(&mut waiting).is_pending());
         assert_eq!(
             ready(p.b.h.close(SessionCode::NO_ERROR, Bytes::new())),
-            Err(SessionError::WaitLimit)
+            Err(CloseError::WaitLimit {
+                source: WaitLimitError
+            })
         );
         assert_eq!(p.b.h.end(), None);
     }
     ready(w.object(head(1, 1), b(b"x"))).unwrap();
     assert!(once(p.b.h.close(SessionCode::NO_ERROR, Bytes::new())).is_pending());
-    assert_eq!(w.finish(), Err(SessionError::Closed));
+    assert_eq!(
+        w.finish(),
+        Err(WriteError::Admission {
+            source: AdmissionError::Closed {
+                source: ClosedError
+            }
+        })
+    );
     assert_eq!(
         ready(w.object(head(2, 1), b(b"x"))),
-        Err(SessionError::Closed)
+        Err(ObjectWriteError::Write {
+            source: WriteError::Admission {
+                source: AdmissionError::Closed {
+                    source: ClosedError
+                }
+            }
+        })
     );
     assert_eq!(
         ready(tx.send_datagram(packet(0))),
-        Err(SessionError::Closed)
+        Err(DatagramError::Admission {
+            source: AdmissionError::Closed {
+                source: ClosedError
+            }
+        })
     );
 }
 
@@ -707,7 +776,9 @@ impl Wake for FinishWhileSending {
         RETRY.with(|w| {
             assert_eq!(
                 w.borrow_mut().as_mut().unwrap().finish(),
-                Err(SessionError::TrackBusy)
+                Err(WriteError::Track {
+                    source: TrackError::TrackBusy
+                })
             )
         });
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -785,7 +856,10 @@ fn cancelled_or_over_budget_datagrams_cannot_replace_track_history() {
                     {
                         *payload = Bytes::from(vec![0; 512])
                     }
-                    assert_eq!(ready(tx.send_datagram(d)), Err(SessionError::DatagramBytes));
+                    assert_eq!(
+                        ready(tx.send_datagram(d)),
+                        Err(DatagramError::DatagramBytes)
+                    );
                 }
                 _ => {
                     assert!(matches!(
@@ -793,11 +867,13 @@ fn cancelled_or_over_budget_datagrams_cannot_replace_track_history() {
                             group: 1,
                             object: 0
                         })]),
-                        Err(SessionError::StaleLargest { .. })
+                        Err(NotificationError::StaleLargest { .. })
                     ));
                     assert_eq!(
                         ready(tx.send_datagram(d)),
-                        Err(SessionError::MalformedTrack)
+                        Err(DatagramError::Track {
+                            source: TrackError::MalformedTrack
+                        })
                     );
                 }
             }

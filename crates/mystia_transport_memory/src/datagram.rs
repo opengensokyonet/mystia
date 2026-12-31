@@ -3,6 +3,7 @@ use core::pin::Pin;
 use nitori_call::family_receiver;
 use nitori_io::{ReceiveItem, SendItem, Value};
 /// An independent datagram poll handle. Dropping it revokes the pending read.
+#[must_use = "retain the datagram endpoint to exchange packets"]
 pub struct MemoryDatagrams<Z: Synchronization> {
     side: usize,
     wait: Wait<Z>,

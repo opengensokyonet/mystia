@@ -11,28 +11,37 @@ use nitori_call::{OnAccess, ReceiverAccess};
 use nitori_codec::{BoundedPayload, DecodeFrom, DecodeOn, DecodeToEndError, PayloadError};
 use nitori_io::{ByteLength, Read, ReadExt, Value};
 use nitori_tlv::{ReadHeaderError, TlvHeader};
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 
 /// Default maximum body length before SETUP.
 pub const DEFAULT_MAX_CONTROL_MESSAGE_SIZE: u64 = 65535;
 /// Header fields retain their original widths until both have been read.
 pub type Header = TlvHeader<VarIntField, VarIntField>;
 /// Failure reading a bounded message.
+///
+/// A wire failure requires an explicit message-reading context.
+///
+/// ```compile_fail,E0277
+/// use mystia_wire::{WireError, message::ReadMessageError};
+/// let _: ReadMessageError<core::fmt::Error> = WireError::EmptyTrackName.into();
+/// ```
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum ReadMessageError<E> {
     /// A raw header field failed.
+    #[snafu(display("a raw header field failed"))]
     Header {
         /// Progress and underlying source.
         source: ReadHeaderError<ReadVarIntError<E>, ReadVarIntError<E>, !, Header>,
     },
     /// The outer payload failed, ended early, or continued past the message.
+    #[snafu(display("the outer payload failed, ended early, or continued past the message"))]
     Payload {
         /// Bounded payload diagnostics.
         source: DecodeToEndError<PayloadError<E, u64>, u64>,
     },
     /// The body violates the negotiated wire format.
-    #[snafu(transparent)]
+    #[snafu(display("invalid control message body"))]
     Wire {
         /// Specific violation.
         source: WireError,
@@ -60,15 +69,18 @@ impl<S: ReceiverAccess<Family = F>, F: Read<Metadata = ()>> Body<S> {
     async fn append(&mut self, mut count: u64) -> Result<(), ReadMessageError<F::Error>> {
         let remaining = self.payload.remaining();
         if count > remaining {
-            return Err(WireError::Truncated {
-                missing: count - remaining,
-            }
-            .into());
+            return Err(ReadMessageError::Wire {
+                source: WireError::Truncated {
+                    missing: count - remaining,
+                },
+            });
         }
         while count != 0 {
             let room = count.limit(self.bytes.remaining_mut());
             if room == 0 {
-                return Err(WireError::FieldLengthExceeded.into());
+                return Err(ReadMessageError::Wire {
+                    source: WireError::FieldLengthExceeded,
+                });
             }
             let segment = self
                 .payload
@@ -77,7 +89,8 @@ impl<S: ReceiverAccess<Family = F>, F: Read<Metadata = ()>> Body<S> {
                 .map_err(|source| ReadMessageError::Payload {
                     source: DecodeToEndError::Value { source },
                 })?
-                .ok_or(WireError::Truncated { missing: count })?;
+                .ok_or(WireError::Truncated { missing: count })
+                .context(read_message_error::WireSnafu)?;
             count -= segment.count.get() as u64;
         }
         Ok(())
@@ -94,7 +107,9 @@ impl<S: ReceiverAccess<Family = F>, F: Read<Metadata = ()>> Body<S> {
     async fn binary(&mut self, max: u64) -> Result<u64, ReadMessageError<F::Error>> {
         let length = self.number().await?;
         if length > max {
-            return Err(WireError::FieldLengthExceeded.into());
+            return Err(ReadMessageError::Wire {
+                source: WireError::FieldLengthExceeded,
+            });
         }
         self.append(length).await?;
         Ok(length)
@@ -103,13 +118,17 @@ impl<S: ReceiverAccess<Family = F>, F: Read<Metadata = ()>> Body<S> {
     async fn namespace(&mut self) -> Result<u64, ReadMessageError<F::Error>> {
         let count = self.number().await?;
         if count > fields::MAX_NAMESPACE_FIELDS {
-            return Err(WireError::InvalidTrackNamespace.into());
+            return Err(ReadMessageError::Wire {
+                source: WireError::InvalidTrackNamespace,
+            });
         }
         let mut budget = fields::MAX_TRACK_NAME_BYTES;
         for _ in 0..count {
             let length = self.binary(budget).await?;
             if length == 0 {
-                return Err(WireError::InvalidTrackNamespace.into());
+                return Err(ReadMessageError::Wire {
+                    source: WireError::InvalidTrackNamespace,
+                });
             }
             budget -= length;
         }
@@ -129,7 +148,7 @@ impl<S: ReceiverAccess<Family = F>, F: Read<Metadata = ()>> Body<S> {
             let parsed = params::parameter_value(&mut &self.bytes[start..], id).map(drop);
             match parsed {
                 Err(WireError::Truncated { missing }) => self.append(missing).await?,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(ReadMessageError::Wire { source: error }),
                 Ok(()) => return Ok(()),
             }
         }
@@ -138,11 +157,13 @@ impl<S: ReceiverAccess<Family = F>, F: Read<Metadata = ()>> Body<S> {
     async fn parameters(&mut self) -> Result<(), ReadMessageError<F::Error>> {
         let mut id = 0;
         for i in 0..self.number().await? {
-            id = params::parameter_id(id, self.number().await?, false, i == 0)?;
+            id = params::parameter_id(id, self.number().await?, false, i == 0)
+                .context(read_message_error::WireSnafu)?;
             if id == 35 {
                 let mut child = 0;
                 for j in 0..self.number().await? {
-                    child = params::parameter_id(child, self.number().await?, true, j == 0)?;
+                    child = params::parameter_id(child, self.number().await?, true, j == 0)
+                        .context(read_message_error::WireSnafu)?;
                     self.parameter(child).await?;
                 }
             } else {
@@ -181,7 +202,9 @@ impl<S: ReceiverAccess<Family = F>, F: Read<Metadata = ()>> Body<S> {
                 self.number().await?;
                 let budget = self.namespace().await?;
                 if self.binary(budget).await? == 0 {
-                    return Err(WireError::EmptyTrackName.into());
+                    return Err(ReadMessageError::Wire {
+                        source: WireError::EmptyTrackName,
+                    });
                 }
                 self.parameters().await?;
             }
@@ -199,7 +222,8 @@ impl<S: ReceiverAccess<Family = F>, F: Read<Metadata = ()>> Body<S> {
                 self.parameters().await?;
             }
         }
-        let decoded = Message::decode_body(kind, self.bytes.freeze())?;
+        let decoded = Message::decode_body(kind, self.bytes.freeze())
+            .context(read_message_error::WireSnafu)?;
         self.payload
             .decode_to_end::<End, OnAccess>()
             .await
@@ -234,7 +258,7 @@ pub async fn read_body<S: ReceiverAccess<Family: Read<Metadata = ()>>>(
     header: Header,
     limit: u64,
 ) -> Result<DecodedMessage, ReadMessageError<<S::Family as Read>::Error>> {
-    let kind = classify(&header, limit)?;
+    let kind = classify(&header, limit).context(read_message_error::WireSnafu)?;
     Body {
         payload: BoundedPayload::new(io, header.length.value.value()),
         bytes: BytesMut::new(),

@@ -2,13 +2,14 @@
 
 Bidirectional Media over QUIC Transport (`draft-ietf-moq-transport-23`) endpoint session layer over an already negotiated `mystia_transport::Transport`.
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking `draft-ietf-moq-transport-23`. Public APIs may change before stability. Builds in `no_std` environments with `alloc` (default `std` for `MutexSynchronization`), forbids `unsafe` code, and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`, `type_alias_impl_trait`). Also re-exported as `mystia::session` from [`mystia`](https://docs.rs/mystia).
+> **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking `draft-ietf-moq-transport-23`. Public APIs may change before stability. Builds in `no_std` environments with `alloc` (default `std` for `MutexSynchronization`), forbids `unsafe` code, and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`). Also re-exported as `mystia::session` from [`mystia`](https://docs.rs/mystia).
 
 ## Driving contract and operation model
 
 Choose synchronization separately for the transport and session. The example uses `RefCellSynchronization` on one thread. With `std`, use `pair::<MutexSynchronization>` and `Session::new::<MutexSynchronization, _, _>` for cross-thread use when the transport, clock, and stored diagnostics support it.
 
-- **Concurrent driver ownership**: `Session::new` takes a `Transport`, a `MonotonicClock + 'static`, and a `Config`, returning `(SessionDriver, SessionHandle)`. You **must** poll `SessionDriver` concurrently with application calls on `SessionHandle` and the underlying transport until shutdown completes (`SessionHandle::close`), otherwise no `SETUP`, request, subgroup, or datagram traffic can make progress. Dropping `SessionDriver` before transport completion ends pending closes with `SessionError::DriverDropped`.
+- **Concurrent driver ownership**: `Session::new` takes a `Transport`, a `MonotonicClock + 'static`, and a `Config`, returning `StartedSession`. You **must** poll `SessionDriver` concurrently with application calls on `SessionHandle` and the underlying transport until shutdown completes (`SessionHandle::close`), otherwise no `SETUP`, request, subgroup, or datagram traffic can make progress. Dropping `SessionDriver` before transport completion ends pending closes with `CloseError::DriverDropped`.
+- **Failure reporting**: each operation returns a typed error. Follow `Error::source()` to the underlying cause. A `SharedTransportError` exposes the original `TransportError` via `as_ref()`, even after the session ends. Use `take_driver_failure()` for unsolicited driver diagnostics.
 - **Explicit request authorization**: inbound requests arrive through `SessionHandle::accept_request()`. Keep the returned `Request` handle alive for the lifetime of the request (dropping it cancels the request) and call `accept()` / `respond(...)` or `reject(...)` explicitly.
 - **Session operations**:
 
@@ -27,10 +28,10 @@ Direct dependencies for the runnable example below:
 ```toml
 [dependencies]
 bytes = "1"
-mystia_session = { version = "0.1.0-alpha.1", features = ["std"] }
-mystia_transport = { version = "0.1.0-alpha.1", features = ["std"] }
-mystia_transport_memory = { version = "0.1.0-alpha.1", features = ["std"] }
-mystia_wire = { version = "0.1.0-alpha.1", features = ["std"] }
+mystia_session = "0.1.0-alpha.1"
+mystia_transport = "0.1.0-alpha.1"
+mystia_transport_memory = "0.1.0-alpha.1"
+mystia_wire = "0.1.0-alpha.1"
 nitori_clock_tokio = "0.1.0-alpha.2"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 ```
@@ -41,7 +42,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 ```rust
 use bytes::Bytes;
-use mystia_session::{Config, Event, RefCellSynchronization, Role, Session};
+use mystia_session::{Config, Event, RefCellSynchronization, Role, Session, StartedSession};
 use mystia_transport::SessionEnd;
 use mystia_transport_memory::{Config as MemoryConfig, Pair, pair};
 use mystia_wire::{
@@ -56,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
     let clock = TokioClock;
 
-    let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
+    let StartedSession { driver: client_driver, handle: client } = Session::new::<RefCellSynchronization, _, _>(
         first,
         clock,
         Config {
@@ -64,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     )?;
-    let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
+    let StartedSession { driver: server_driver, handle: server } = Session::new::<RefCellSynchronization, _, _>(
         second,
         clock,
         Config {

@@ -160,6 +160,7 @@ impl<Z: Synchronization> Drop for Half<Z> {
     }
 }
 /// Exclusive read cursor. Drop abandons unread data and signals the peer.
+#[must_use = "read or stop the receiving stream"]
 pub struct MemoryReceive<Z: Synchronization>(Half<Z>);
 family_receiver!(impl [Z: Synchronization] for MemoryReceive<Z>);
 impl<Z: Synchronization> Unpin for MemoryReceive<Z> {}
@@ -274,6 +275,7 @@ impl<Z: Synchronization> ReceiveStream for MemoryReceive<Z> {
     }
 }
 /// Sending direction. Drop before a terminal signal simulates a zero-code reset.
+#[must_use = "finish or reset the sending stream"]
 pub struct MemorySend<Z: Synchronization>(Half<Z>);
 family_receiver!(impl [Z: Synchronization] for MemorySend<Z>);
 impl<Z: Synchronization> Unpin for MemorySend<Z> {}

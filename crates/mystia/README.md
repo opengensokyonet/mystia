@@ -29,7 +29,7 @@ With `std` and the in-memory transport for testing:
 
 ```toml
 [dependencies]
-mystia = { version = "0.1.0-alpha.1", features = ["std", "transport-memory"] }
+mystia = { version = "0.1.0-alpha.1", features = ["transport-memory"] }
 ```
 
 Transport traits only (no nightly syntax in `mystia_transport` itself; consumer builds still require `nightly-2026-12-22` through transitive `nitori_call`/`nitori_io` dependencies):
@@ -54,14 +54,14 @@ Direct Cargo dependencies:
 ```toml
 [dependencies]
 bytes = "1"
-mystia = { version = "0.1.0-alpha.1", features = ["std", "transport-memory"] }
+mystia = { version = "0.1.0-alpha.1", features = ["transport-memory"] }
 nitori_clock_tokio = "0.1.0-alpha.2"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 ```
 
 ```rust
 use bytes::Bytes;
-use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, Track};
+use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, StartedSession, Track};
 use mystia::transport::SessionEnd;
 use mystia::transport_memory::{Config as MemoryConfig, Pair, pair};
 use mystia::wire::{
@@ -77,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
     let clock = TokioClock;
 
-    let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
+    let StartedSession { driver: client_driver, handle: client } = Session::new::<RefCellSynchronization, _, _>(
         first,
         clock,
         Config {
@@ -85,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     )?;
-    let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
+    let StartedSession { driver: server_driver, handle: server } = Session::new::<RefCellSynchronization, _, _>(
         second,
         clock,
         Config {

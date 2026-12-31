@@ -221,23 +221,23 @@ impl Tokens {
             !entry.deleting.is_some_and(|c| c.id == id)
         });
     }
-    fn apply<F>(
+    fn apply(
         &mut self,
         b: &Bytes,
         limit: u64,
         stream: RequestId,
         id: RequestId,
-    ) -> Result<Option<(u64, Bytes)>, F> {
+    ) -> Result<Option<(u64, Bytes)>, ParameterError> {
         let change = Change {
             stream,
             id,
             stage: Stage::Reserved,
         };
-        match Token::decode(b.clone())? {
+        match Token::decode(b.clone()).map_err(|source| ParameterError::Wire { source })? {
             Token::UseValue { kind, value } => Ok(Some((kind, value))),
             Token::Register { alias, kind, value } => {
                 if self.0.contains_key(&alias) {
-                    return Err(SessionError::DuplicateAlias { alias });
+                    return Err(ParameterError::DuplicateAlias { alias });
                 }
                 let charge = value.len() as u64 + 16;
                 if self
@@ -248,7 +248,7 @@ impl Tokens {
                     })
                     .is_none_or(|n| n > limit)
                 {
-                    return Err(SessionError::TokenLimit { limit });
+                    return Err(ParameterError::TokenLimit { limit });
                 }
                 let identity = (kind, Bytes::copy_from_slice(&value));
                 self.0.insert(
@@ -272,10 +272,13 @@ impl Tokens {
                             && v.registering
                                 .is_none_or(|c| c.stream == stream && c.stage != Stage::Uncertain)
                     })
-                    .ok_or(SessionError::UnknownAlias { alias })?;
-                if matches!(Token::decode(b.clone())?, Token::Delete(_)) {
+                    .ok_or(ParameterError::UnknownAlias { alias })?;
+                if matches!(
+                    Token::decode(b.clone()).map_err(|source| ParameterError::Wire { source })?,
+                    Token::Delete(_)
+                ) {
                     if v.pinned || !v.uses.is_empty() {
-                        return Err(SessionError::AliasInUse { alias });
+                        return Err(ParameterError::AliasInUse { alias });
                     }
                     v.deleting = Some(change);
                     Ok(None)
@@ -294,38 +297,35 @@ pub(crate) struct Negotiated {
     pub(super) tokens: Tokens,
 }
 impl Negotiated {
-    pub(crate) fn setup_tokens(&mut self, options: &[KeyValue]) -> core::result::Result<(), Code> {
+    pub(crate) fn setup_tokens(&mut self, options: &[KeyValue]) -> Result<(), ProtocolError> {
         for entry in options {
             if let KeyValue::Bytes(b) = entry
                 && entry.key() == AUTH_TOKEN
             {
                 match self
                     .tokens
-                    .apply::<!>(b.value(), self.cache, RequestId(0), RequestId(0))
+                    .apply(b.value(), self.cache, RequestId(0), RequestId(0))
                 {
                     Ok(_) => self.tokens.response(RequestId(0)),
-                    Err(SessionError::TokenLimit { .. }) => (),
-                    Err(SessionError::DuplicateAlias { .. }) => {
-                        return Err(Code::DUPLICATE_AUTH_TOKEN_ALIAS);
-                    }
-                    Err(_) => return Err(Code::MALFORMED_AUTH_TOKEN),
+                    Err(ParameterError::TokenLimit { .. }) => (),
+                    Err(source) => return Err(ProtocolError::SetupToken { source }),
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) fn check<F>(
+    pub(super) fn check(
         &self,
         p: &[Parameter],
         mut ranges: [u64; 5],
         stream: RequestId,
         id: RequestId,
-    ) -> Result<(Tokens, [u64; 5]), F> {
+    ) -> Result<(Tokens, [u64; 5]), ParameterError> {
         let mut tokens = self.tokens.clone();
         let mut replaced = [false; 5];
         let mut seen = alloc::collections::BTreeSet::new();
-        let invalid = || SessionError::FilterLimit {
+        let invalid = || ParameterError::FilterLimit {
             limit: self.filters,
         };
         for v in p {
@@ -335,7 +335,7 @@ impl Negotiated {
                     if let Some(value) = tokens.apply(b, self.cache, stream, id)?
                         && !seen.insert(value)
                     {
-                        return Err(SessionError::DuplicateToken);
+                        return Err(ParameterError::DuplicateToken);
                     }
                     continue;
                 }
@@ -348,7 +348,7 @@ impl Negotiated {
                     // Preserve nested filter diagnostics. A valid fill still
                     // requires a fetch stream lifecycle (section 3.4.1).
                     nested.check(sub, [0; 5], stream, id)?;
-                    return Err(SessionError::UnsupportedFill);
+                    return Err(ParameterError::UnsupportedFill);
                 }
                 SubgroupFilter(b)
                 | ObjectIdFilter(b)
@@ -370,11 +370,11 @@ impl Negotiated {
             }
             let mut fields = &b[1..];
             if matches!(v, ObjectPropertyFilter(_) | TrackPropertyFilter(_)) {
-                decode_prefix(&mut fields)?;
+                decode_prefix(&mut fields).map_err(|source| ParameterError::Wire { source })?;
             }
             let mut count = 0u64;
             while !fields.is_empty() {
-                decode_prefix(&mut fields)?;
+                decode_prefix(&mut fields).map_err(|source| ParameterError::Wire { source })?;
                 count += 1
             }
             ranges[i] = ranges[i]

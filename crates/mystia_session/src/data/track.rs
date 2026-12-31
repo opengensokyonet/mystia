@@ -163,7 +163,7 @@ impl Facts {
     }
     // §§10.8–10.9. A claim can precede or follow the object that disproves it.
     // Group facts and object modes have independent eviction budgets.
-    fn check_history<F>(&self, v: Object) -> Result<(), F> {
+    fn check_history(&self, v: Object) -> Result<(), TrackError> {
         let at = v.location;
         let gaps = v.gaps;
         let inconsistent = |old| matches!((gaps.group, old), (Some(a), Some(b)) if a != b);
@@ -186,7 +186,7 @@ impl Facts {
             || self.normal.is_some_and(|l| gaps.conflicts(at, l))
             || self.end.is_some_and(|l| gaps.conflicts(at, l))
         {
-            return Err(SessionError::MalformedTrack);
+            return Err(TrackError::MalformedTrack);
         }
         if let Some(group) = self.groups.get(&at.group) {
             let covered = |id| Gaps::covers(at.object, gaps.object, id);
@@ -201,12 +201,12 @@ impl Facts {
                                 || sub.end.is_some_and(covered)
                         }))
             {
-                return Err(SessionError::MalformedTrack);
+                return Err(TrackError::MalformedTrack);
             }
         }
         Ok(())
     }
-    fn check<F>(&self, v: Object) -> Result<(), F> {
+    fn check(&self, v: Object) -> Result<(), TrackError> {
         let at = v.location;
         let id = at.object;
         let group = self.groups.get(&at.group);
@@ -221,7 +221,7 @@ impl Facts {
             || v.status == ObjectStatus::EndOfGroup
                 && group.is_some_and(|g| g.normal.is_some_and(|n| n >= id))
         {
-            return Err(SessionError::MalformedTrack);
+            return Err(TrackError::MalformedTrack);
         }
         let ends = v.group_end || v.status == ObjectStatus::EndOfGroup;
         if self.end.is_some_and(|end| at > end)
@@ -241,7 +241,7 @@ impl Facts {
                     })
             })
         {
-            return Err(SessionError::MalformedTrack);
+            return Err(TrackError::MalformedTrack);
         }
         Ok(())
     }
@@ -321,12 +321,12 @@ pub(crate) struct Reservation {
     evict: Vec<(u64, Option<u64>)>,
 }
 impl Facts {
-    fn plan<F>(
+    fn plan(
         &self,
         v: Object,
         limit: usize,
         active: impl Fn(u64, Option<u64>) -> bool,
-    ) -> Result<Vec<(u64, Option<u64>)>, F> {
+    ) -> Result<Vec<(u64, Option<u64>)>, TrackError> {
         self.check(v)?;
         let group = self.groups.get(&v.location.group);
         let need = usize::from(group.is_none())
@@ -337,7 +337,7 @@ impl Facts {
         let mut excess = self
             .entries
             .checked_add(need)
-            .ok_or(SessionError::TrackCapacity)?
+            .ok_or(TrackError::TrackCapacity)?
             .saturating_sub(limit);
         let mut evict = vec![];
         // Keep live streams pinned. Only evict cold history on commit.
@@ -364,7 +364,7 @@ impl Facts {
         if excess == 0 {
             Ok(evict)
         } else {
-            Err(SessionError::TrackCapacity)
+            Err(TrackError::TrackCapacity)
         }
     }
 }
@@ -388,7 +388,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         id: RequestId,
         object: Object,
         commit: bool,
-    ) -> SessionResult<T, Z, ()> {
+    ) -> Result<(), TrackError> {
         let reservation = self.reserve_object(id, object)?;
         self.settle(reservation, commit)
     }
@@ -411,7 +411,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             .values()
             .any(|r| r.publisher == facts.publisher && r.track.as_ref() == Some(&facts.track))
     }
-    fn history_slot(&self) -> SessionResult<T, Z, Option<usize>> {
+    fn history_slot(&self) -> Result<Option<usize>, TrackError> {
         if self.history.len() + self.staging.iter().filter(|v| v.replace.is_none()).count()
             < self.cfg.requests.saturating_mul(2)
         {
@@ -421,7 +421,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             .iter()
             .position(|v| !v.busy && !self.active_history(v))
             .map(Some)
-            .ok_or(SessionError::TrackCapacity)
+            .ok_or(TrackError::TrackCapacity)
     }
     // A publisher can announce an object before its data arrives, or after
     // another stream has already delivered a gap covering that location.
@@ -485,16 +485,20 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         &mut self,
         id: RequestId,
         object: Object,
-    ) -> SessionResult<T, Z, Reservation> {
-        let r = self.records.get(&id).ok_or(SessionError::RequestEnded)?;
+    ) -> Result<Reservation, TrackError> {
+        let r = self.records.get(&id).ok_or(TrackError::RequestEnded {
+            source: RequestEndedError,
+        })?;
         let publisher = r.publisher;
-        let track = r.track.as_ref().ok_or(SessionError::NotPublishing)?;
+        let track = r.track.as_ref().ok_or(TrackError::NotPublishing {
+            source: NotPublishingError,
+        })?;
         if self
             .staging
             .iter()
             .any(|v| v.facts.track == *track && v.facts.publisher == publisher)
         {
-            return Err(SessionError::TrackBusy);
+            return Err(TrackError::TrackBusy);
         }
         let existing = self
             .history
@@ -507,7 +511,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             fresh.insert(Facts::new(track, publisher, r.largest))
         };
         if facts.busy {
-            return Err(SessionError::TrackBusy);
+            return Err(TrackError::TrackBusy);
         }
         let protected = |at: Location| {
             if publisher {
@@ -541,7 +545,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                     .modes
                     .iter()
                     .find(|seen| !protected(seen.location))
-                    .ok_or(SessionError::TrackCapacity)?
+                    .ok_or(TrackError::TrackCapacity)?
                     .location,
             )
         } else {
@@ -605,7 +609,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             self.fail(Code::INTERNAL_ERROR, e)
         }
     }
-    fn settle(&mut self, reservation: Reservation, commit: bool) -> SessionResult<T, Z, ()> {
+    fn settle(&mut self, reservation: Reservation, commit: bool) -> Result<(), TrackError> {
         let Reservation {
             slot,
             discard,
@@ -687,7 +691,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             return false;
         };
         if let Err(err) = self.facts(id, Object::packet(packet).unwrap(), true) {
-            if err == SessionError::MalformedTrack {
+            if err == TrackError::MalformedTrack {
                 self.malformed(TrackAlias(*track_alias), e)
             }
             return false;

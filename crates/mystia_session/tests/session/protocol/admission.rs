@@ -10,15 +10,15 @@ fn reserved_first_field_is_exact_and_symmetric() {
         };
         assert!(matches!(
             ready(r.end.h.subscribe(track.clone(), vec![])),
-            Err(SessionError::ReservedNamespace)
+            Err(OpenRequestError::ReservedNamespace)
         ));
         assert!(matches!(
             ready(r.end.h.publish(track.clone(), vec![], track_props())),
-            Err(SessionError::ReservedNamespace)
+            Err(OpenRequestError::ReservedNamespace)
         ));
         assert!(matches!(
             ready(r.end.h.publish_namespace(track.namespace, vec![])),
-            Err(SessionError::ReservedNamespace)
+            Err(OpenRequestError::ReservedNamespace)
         ));
     }
     assert_eq!(r.end.io.outstanding(StreamDirection::Bidirectional), 0);
@@ -76,7 +76,9 @@ fn unsupported_fill_is_rejected_before_open() {
     ] {
         assert!(matches!(
             ready(r.end.h.subscribe(track(), vec![fill.clone()])),
-            Err(SessionError::UnsupportedFill)
+            Err(OpenRequestError::Parameters {
+                source: ParameterError::UnsupportedFill
+            })
         ));
         assert!(matches!(
             ready(r.end.h.publish(
@@ -90,7 +92,9 @@ fn unsupported_fill_is_rejected_before_open() {
                 ],
                 track_props()
             )),
-            Err(SessionError::UnsupportedFill)
+            Err(OpenRequestError::Parameters {
+                source: ParameterError::UnsupportedFill
+            })
         ));
     }
     assert_eq!(r.end.io.outstanding(StreamDirection::Bidirectional), 0);
@@ -127,8 +131,11 @@ fn goaway_revokes_all_pending_opens_before_credit_returns() {
     r.end.pump();
     assert_eq!(wake.0.load(Ordering::SeqCst), 3);
     assert_eq!(ready(migration), Ok(goaway()));
-    assert!(matches!(ready(first), Err(SessionError::PeerMigrating)));
-    assert!(matches!(ready(second), Err(SessionError::PeerMigrating)));
+    assert!(matches!(ready(first), Err(OpenRequestError::PeerMigrating)));
+    assert!(matches!(
+        ready(second),
+        Err(OpenRequestError::PeerMigrating)
+    ));
     assert_eq!(Arc::strong_count(&wake), 1);
     drop((held, remote));
     r.end.pump();

@@ -11,7 +11,7 @@ impl<'a, T: Transport, C: Clock, Z: Synchronization> ResetGuard<'a, T, C, Z> {
         state: &mut State<T, C, Z>,
         effects: &mut Effects<T, Z>,
     ) -> Option<Self> {
-        if effects.reset.is_empty() && effects.acks.is_empty() && effects.stop.is_empty() {
+        if !effects.has_teardown() {
             return None;
         }
         let Some(next) = state.resetting.checked_add(1) else {
@@ -32,16 +32,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> Drop for ResetGuard<'_, T, C, Z
                 .flatten()
         });
         if let Some(waker) = wake {
-            #[cfg(feature = "std")]
-            {
-                extern crate std;
-                if std::thread::panicking() {
-                    // Preserve the original transport panic if the driver wake also fails.
-                    let _ = std::panic::catch_unwind(|| waker.wake());
-                    return;
-                }
-            }
-            waker.wake();
+            let mut steps = nitori_sync::unwinding::Steps::new();
+            steps.run(move || waker.wake());
+            steps.finish();
         }
     }
 }
@@ -93,7 +86,10 @@ mod tests {
     #[test]
     fn reset_overflow_preserves_outstanding_barriers() {
         let io = pair::<RefCellSynchronization>(Default::default());
-        let (_driver, h) = Session::new::<RefCellSynchronization, _, _>(
+        let StartedSession {
+            driver: _driver,
+            handle: h,
+        } = Session::new::<RefCellSynchronization, _, _>(
             io.first.clone(),
             Frozen,
             Config::default(),
@@ -114,7 +110,10 @@ mod tests {
     #[test]
     fn reset_unwind_releases_barrier_and_wakes_driver() {
         let io = pair::<RefCellSynchronization>(Default::default());
-        let (mut driver, h) = Session::new::<RefCellSynchronization, _, _>(
+        let StartedSession {
+            mut driver,
+            handle: h,
+        } = Session::new::<RefCellSynchronization, _, _>(
             io.first.clone(),
             Frozen,
             Config::default(),
@@ -156,5 +155,102 @@ mod tests {
             Poll::Ready(SessionEnd::Local)
         ));
         assert_eq!(close.poll(cx), Poll::Ready(Ok(())));
+    }
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panicking_reset_cannot_skip_later_teardown_or_notifications() {
+        use mystia_transport_memory::{MemoryError, PeerCode};
+        let io = pair::<RefCellSynchronization>(Default::default());
+        let StartedSession {
+            driver: _driver,
+            handle: h,
+        } = Session::new::<RefCellSynchronization, _, _>(
+            io.first.clone(),
+            Frozen,
+            Config::default(),
+        )
+        .unwrap();
+        let cx = &mut Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(first)) = pin!(io.first.open_unidirectional()).poll(cx) else {
+            panic!("open stalled")
+        };
+        let Poll::Ready(Ok(mut peer)) = pin!(io.second.accept_unidirectional()).poll(cx) else {
+            panic!("accept stalled")
+        };
+        let bomb = Waker::from(Arc::new(PanicOnReset));
+        assert!(
+            Pin::new(&mut peer)
+                .poll_read(&mut Context::from_waker(&bomb), &mut &mut [0_u8; 1][..])
+                .is_pending()
+        );
+        let Poll::Ready(Ok(second)) = pin!(io.first.open_unidirectional()).poll(cx) else {
+            panic!("open stalled")
+        };
+        let Poll::Ready(Ok(mut receiver)) = pin!(io.second.accept_unidirectional()).poll(cx) else {
+            panic!("accept stalled")
+        };
+        let Poll::Ready(Ok(sender)) = pin!(io.second.open_unidirectional()).poll(cx) else {
+            panic!("open stalled")
+        };
+        let Poll::Ready(Ok(incoming)) = pin!(io.first.accept_unidirectional()).poll(cx) else {
+            panic!("accept stalled")
+        };
+        let wakes = Arc::new(Count::default());
+        let waker = Waker::from(wakes.clone());
+        let (registration, _relay) = data::Registration::pair(&Context::from_waker(&waker));
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            h.change(|_, e| {
+                e.reset.push((first, 7));
+                e.reset.push((second, 9));
+                e.stop(incoming, StreamCode::CANCELLED);
+                e.notify_io.push(registration);
+                e.wake(Some(waker));
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"peer observed reset"));
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
+        assert_eq!(h.shared.with(|s| s.resetting), 0);
+        assert!(matches!(
+            Pin::new(&mut receiver).poll_read(cx, &mut &mut [0_u8; 1][..]),
+            Poll::Ready(Err(MemoryError::Reset {
+                code: PeerCode::Application(9)
+            }))
+        ));
+        assert!(
+            matches!(pin!(sender.stopped()).poll(cx),Poll::Ready(mystia_transport::Observation::Application(n)) if StreamCode(n)==StreamCode::CANCELLED)
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn reset_barrier_wake_propagates_only_the_first_panic() {
+        let io = pair::<RefCellSynchronization>(Default::default());
+        let StartedSession {
+            driver: _driver,
+            handle: h,
+        } = Session::new::<RefCellSynchronization, _, _>(io.first, Frozen, Config::default())
+            .unwrap();
+        for unwind in [false, true] {
+            let wake = Waker::from(Arc::new(PanicOnReset));
+            h.shared.with(|s| {
+                s.resetting = 1;
+                s.driver = Some(wake)
+            });
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                let _barrier = ResetGuard { handle: &h };
+                if unwind {
+                    panic!("original panic")
+                }
+            }))
+            .unwrap_err();
+            let expected = if unwind {
+                "original panic"
+            } else {
+                "peer observed reset"
+            };
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&expected));
+            assert_eq!(h.shared.with(|s| s.resetting), 0);
+        }
     }
 }

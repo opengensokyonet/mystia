@@ -21,8 +21,7 @@ pub(super) struct Registration {
 }
 #[derive(Default)]
 pub(super) struct Deferred {
-    wake: Vec<Waker>,
-    old: Vec<Waker>,
+    wake: nitori_sync::wakes::Wakes,
     pub bytes: Vec<Bytes>,
 }
 pub(super) fn change<T>(
@@ -31,9 +30,7 @@ pub(super) fn change<T>(
 ) -> T {
     let mut done = Deferred::default();
     let result = shared.with(|state| op(state, &mut done));
-    for w in done.wake {
-        w.wake()
-    }
+    done.wake.flush();
     result
 }
 impl State {
@@ -49,7 +46,7 @@ impl State {
         for r in &mut self.waiters {
             if r.event == event {
                 if let Some(w) = r.waker.take() {
-                    done.wake.push(w)
+                    done.wake.wake(w)
                 }
                 break;
             }
@@ -67,13 +64,16 @@ impl State {
             if !matches(r.event) {
                 return true;
             }
-            done.wake.extend(r.waker.take());
+            if let Some(task) = r.waker.take() {
+                done.wake.wake(task)
+            }
             false
         })
     }
     pub(super) fn wake_all(&mut self, done: &mut Deferred) {
-        done.wake
-            .extend(self.waiters.drain(..).filter_map(|r| r.waker))
+        for w in self.waiters.drain(..).filter_map(|r| r.waker) {
+            done.wake.wake(w)
+        }
     }
 }
 pub(super) struct Wait<Z: Synchronization> {
@@ -97,7 +97,9 @@ impl<Z: Synchronization> Wait<Z> {
             && let Some(r) = s.waiters.remove(i)
         {
             let notified = r.waker.is_none();
-            done.old.extend(r.waker);
+            if let Some(old) = r.waker {
+                done.wake.discard(old)
+            }
             return notified;
         }
         false
@@ -116,8 +118,9 @@ impl<Z: Synchronization> Wait<Z> {
                     .iter_mut()
                     .find(|r| Arc::ptr_eq(&r.key, &self.key))
                 {
-                    done.old
-                        .extend(core::mem::replace(&mut slot.waker, fresh.take()))
+                    if let Some(old) = core::mem::replace(&mut slot.waker, fresh.take()) {
+                        done.wake.discard(old)
+                    }
                 } else {
                     s.waiters.push_back(Registration {
                         key: self.key.clone(),

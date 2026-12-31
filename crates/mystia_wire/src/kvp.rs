@@ -52,11 +52,13 @@ impl<B> ByteValue<B> {
 #[derive(Debug, Snafu)]
 pub enum KeyError {
     /// Integer keys must be even.
+    #[snafu(display("integer keys must be even"))]
     ExpectedEven {
         /// Rejected raw key.
         key: u64,
     },
     /// Binary keys must be odd.
+    #[snafu(display("binary keys must be odd"))]
     ExpectedOdd {
         /// Rejected raw key.
         key: u64,
@@ -106,11 +108,13 @@ pub const MAX_CONTROL_MESSAGE_SIZE: OddKey = OddKey(9);
 #[snafu(module)]
 pub enum LengthError<E = !> {
     /// Measuring the source failed.
+    #[snafu(display("measuring the source failed"))]
     Measure {
         /// Source error.
         source: E,
     },
     /// The byte count exceeds 65535.
+    #[snafu(display("the byte count exceeds 65535"))]
     TooLong,
 }
 impl<B> KeyValue<B> {
@@ -211,7 +215,12 @@ pub(crate) fn write_list<B: AsRef<[u8]>>(
     let mut prev = 0;
     for entry in items {
         let key = entry.key();
-        put(out, key.checked_sub(prev).ok_or(SequenceError::OutOfOrder)?);
+        put(
+            out,
+            key.checked_sub(prev).ok_or(WireError::Sequence {
+                source: SequenceError::OutOfOrder,
+            })?,
+        );
         match entry {
             KeyValue::Integer(_, n) => put(out, *n),
             KeyValue::Bytes(b) => {

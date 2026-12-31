@@ -335,7 +335,8 @@ fn parameters<B: Buf + SplitTo + AsRef<[u8]>>(
 }
 fn setup<B: Buf + SplitTo + AsRef<[u8]>>(raw: B) -> Result<Vec<KeyValue<B>>> {
     let entries = decode_list(raw)?;
-    KvpPayload::<CoreSetupOptions, _>::borrowed(&entries)?;
+    KvpPayload::<CoreSetupOptions, _>::borrowed(&entries)
+        .map_err(|source| WireError::Sequence { source })?;
     control_limit(&entries)?;
     for item in &entries {
         if let KeyValue::Bytes(v) = item

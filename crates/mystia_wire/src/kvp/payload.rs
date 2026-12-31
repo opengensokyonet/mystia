@@ -12,20 +12,25 @@ use nitori_io::{Combine, Write, adapters::WriteLimit, calls::WriteAllError};
 #[snafu(module)]
 pub enum SequenceError {
     /// Keys must not decrease.
+    #[snafu(display("keys must not decrease"))]
     OutOfOrder,
     /// A single-valued key occurred twice.
+    #[snafu(display("a single-valued key occurred twice"))]
     Duplicate {
         /// Repeated absolute key.
         key: u64,
     },
     /// Sequence would exceed the wire length range.
+    #[snafu(display("sequence would exceed the wire length range"))]
     LengthOverflow,
     /// A known property was used in the wrong context.
+    #[snafu(display("a known property was used in the wrong context"))]
     WrongScope {
         /// Offending key.
         key: u64,
     },
     /// Immutable properties must not contain another immutable list.
+    #[snafu(display("immutable properties must not contain another immutable list"))]
     NestedImmutable,
 }
 /// A validated ordered sequence.
@@ -115,11 +120,13 @@ impl<L: Registry, C> KnownLen for KvpPayload<L, C> {
 #[snafu(module)]
 pub enum WriteEntryError<E, P> {
     /// A delta or second header field failed.
+    #[snafu(display("a delta or second header field failed"))]
     Header {
         /// Sink failure.
         source: WriteAllError<E>,
     },
     /// The encoder failed or did not write its declared length.
+    #[snafu(display("the encoder failed or did not write its declared length"))]
     Payload {
         /// Bounded encoder failure.
         source: EncodePayloadError<P, u16>,

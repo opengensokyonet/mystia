@@ -122,7 +122,10 @@ fn reset_releases_reader_and_active_history_while_handle_retains_error() {
                 ready(object.read_chunk(NonZeroUsize::MAX)).unwrap_err()
             } else {
                 raw.inject_reset(reset).unwrap();
-                ready(reader.next()).err().unwrap()
+                match ready(reader.next()).err().unwrap() {
+                    ObjectHeadError::Read { source } => source,
+                    error => panic!("unexpected header failure {error:?}"),
+                }
             };
             drop(raw);
             assert_eq!(
@@ -131,26 +134,23 @@ fn reset_releases_reader_and_active_history_while_handle_retains_error() {
             );
             match reset {
                 mem::PeerCode::Application(_) => {
-                    assert_eq!(
-                        first,
-                        SessionError::Stream {
-                            code: StreamCode(code)
-                        }
+                    assert!(
+                        matches!(&first,ReadError::PeerReset{code:StreamCode(observed),source} if *observed==code && matches!(source.as_ref(),TransportError::Read(mem::MemoryError::Reset{code:signal}) if *signal==reset))
                     );
                 }
                 mem::PeerCode::Transport(_) => {
-                    let SessionError::TransportReset {
+                    let ReadError::TransportReset {
                         code: observed,
-                        ref failure,
+                        source: ref failure,
                     } = first
                     else {
                         panic!("missing transport reset")
                     };
                     assert_eq!(observed, code);
                     assert!(matches!(
-                        p.a.h.take_failure(failure),
-                        Some(TransportError::Reset { code: n, source: mem::MemoryError::Reset { code: c } })
-                            if n == code && c == reset
+                        failure.as_ref(),
+                        TransportError::Reset { code: n, source: mem::MemoryError::Reset { code: c } }
+                            if *n == code && *c == reset
                     ));
                 }
             }
@@ -166,7 +166,85 @@ fn reset_releases_reader_and_active_history_while_handle_retains_error() {
             p.pump();
             let mut next = ready(p.a.h.accept_subgroup()).unwrap();
             assert_eq!(ready(next.next()).unwrap().unwrap().head, head(1, 0));
-            assert_eq!(ready(reader.next()).err(), Some(first));
+            assert_eq!(
+                ready(reader.next()).err(),
+                Some(ObjectHeadError::Read { source: first })
+            );
         }
     }
+}
+
+#[test]
+fn local_priority_eviction_without_peer_reset_keeps_local_signal() {
+    let mut p = Pair::new(
+        Default::default(),
+        Config {
+            streams: 1,
+            ..Default::default()
+        },
+    );
+    let (sub, _publisher) = p.subscribe(vec![]);
+    let alias = sub.alias().unwrap().get();
+    let mut lower = ready(p.b.io.open_unidirectional()).unwrap();
+    write(&mut lower, &header(alias).encode());
+    p.a.pump();
+    let mut reader = ready(p.a.h.accept_subgroup()).unwrap();
+    let mut upper = ready(p.b.io.open_unidirectional()).unwrap();
+    let replacement = SubgroupHeader {
+        priority: Some(1),
+        group_id: 18,
+        ..header(alias)
+    };
+    write(&mut upper, &replacement.encode());
+    p.a.pump();
+    assert!(
+        matches!(ready(lower.stopped()),Observation::Application(n) if StreamCode(n)==StreamCode::EXCESSIVE_LOAD)
+    );
+    assert!(matches!(
+        ready(reader.next()),
+        Err(ObjectHeadError::Read {
+            source: ReadError::Stream {
+                source: StreamError {
+                    code: StreamCode::EXCESSIVE_LOAD
+                }
+            }
+        })
+    ));
+    assert_eq!(
+        ready(p.a.h.accept_subgroup()).unwrap().header(),
+        replacement
+    );
+}
+
+#[test]
+fn malformed_head_stops_reads_before_the_next_driver_turn() {
+    let mut p = Pair::new(
+        Default::default(),
+        Config {
+            property_size: 1,
+            ..Default::default()
+        },
+    );
+    let (sub, _publisher) = p.subscribe(vec![]);
+    let mut tx = ready(p.b.io.open_unidirectional()).unwrap();
+    write(&mut tx, &header(sub.alias().unwrap().get()).encode());
+    p.a.pump();
+    let mut reader = ready(p.a.h.accept_subgroup()).unwrap();
+    // The oversized property block is followed by a valid empty object.
+    write(&mut tx, &[0, 2, 0, 0, 0, 0, 0, 0]);
+    assert!(matches!(
+        ready(reader.next()),
+        Err(ObjectHeadError::Read {
+            source: ReadError::Protocol {
+                source: ProtocolError::Wire {
+                    source: mystia_wire::WireError::FieldLengthExceeded
+                }
+            }
+        })
+    ));
+    assert_eq!(p.a.h.end(), Some(SessionCode::FIELD_LENGTH_EXCEEDED));
+    assert!(ready(reader.next()).unwrap().is_none());
+    assert!(
+        matches!(ready(tx.stopped()),Observation::Application(n) if StreamCode(n)==StreamCode::SESSION_CLOSED)
+    );
 }

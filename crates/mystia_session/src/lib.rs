@@ -3,8 +3,7 @@
 //!
 //! **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking
 //! `draft-ietf-moq-transport-23`. Public APIs may change before stability.
-//! Requires nightly Rust (`impl_trait_in_assoc_type` and
-//! `type_alias_impl_trait`). Also re-exported as `mystia::session` from the
+//! Requires nightly Rust (`impl_trait_in_assoc_type`). Also re-exported as `mystia::session` from the
 //! [`mystia`](https://docs.rs/mystia) umbrella crate.
 //!
 //! This crate builds in `no_std` environments with `alloc` and forbids
@@ -19,7 +18,7 @@
 //! # Key items
 //!
 //! - Starting and driving a session: [`Session::new`],
-//!   [`SessionPair`], [`SessionDriver`],
+//!   [`StartedSession`], [`SessionDriver`],
 //!   [`SessionHandle`], [`Config`], and [`Role`].
 //! - Requests and tracks: [`Request`], [`RequestId`], [`Track`],
 //!   [`TrackAlias`], and [`Event`].
@@ -27,8 +26,13 @@
 //!   [`ObjectPayload`], [`ObjectPayloadSink`], [`StreamView`], [`Delivery`],
 //!   and [`DeliveryReport`].
 //! - Errors and diagnostics: [`StartError`], [`SetupError`],
-//!   [`SessionResult`], [`SessionError`], [`ProtocolError`], [`TransportError`], and
-//!   [`FailureId`].
+//!   [`WaitError`], [`OpenRequestError`], [`ReadError`], [`WriteError`],
+//!   [`ObjectHeadError`], [`ObjectWriteError`], [`ProtocolError`], and
+//!   [`SharedTransportError`].
+//!
+//! A failed operation owns its diagnostic. Follow [`core::error::Error::source`]
+//! to the original failure. [`SharedTransportError`] also exposes the
+//! [`TransportError`] through `AsRef`, including after the session has ended.
 //!
 //! # Driving and flow-control sizing
 //!
@@ -53,7 +57,7 @@
 //! # Example
 //!
 //! **Runnable example** (requires `mystia_session` and `mystia_transport_memory`
-//! with `features = ["std"]`, `mystia_transport`, `mystia_wire`, `bytes = "1"`,
+//! with default features, `mystia_transport`, `mystia_wire`, `bytes = "1"`,
 //! `nitori_clock_tokio = "0.1.0-alpha.2"`, and
 //! `tokio = { version = "1", features = ["macros", "rt", "time"] }`) —
 //! establishing a bidirectional MOQT `draft-23` session, polling both
@@ -63,7 +67,7 @@
 //!
 //! ```rust,ignore
 //! use bytes::Bytes;
-//! use mystia_session::{Config, Event, RefCellSynchronization, Role, Session, Track};
+//! use mystia_session::{Config, Event, RefCellSynchronization, Role, Session, StartedSession, Track};
 //! use mystia_transport::SessionEnd;
 //! use mystia_transport_memory::{Config as MemoryConfig, Pair, pair};
 //! use mystia_wire::{
@@ -79,7 +83,7 @@
 //!     let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
 //!     let clock = TokioClock;
 //!
-//!     let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
+//!     let StartedSession { driver: client_driver, handle: client } = Session::new::<RefCellSynchronization, _, _>(
 //!         first,
 //!         clock,
 //!         Config {
@@ -87,7 +91,7 @@
 //!             ..Default::default()
 //!         },
 //!     )?;
-//!     let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
+//!     let StartedSession { driver: server_driver, handle: server } = Session::new::<RefCellSynchronization, _, _>(
 //!         second,
 //!         clock,
 //!         Config {
@@ -163,7 +167,7 @@
 //! }
 //! ```
 #![no_std]
-#![feature(impl_trait_in_assoc_type, type_alias_impl_trait)]
+#![feature(impl_trait_in_assoc_type)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![recursion_limit = "512"]
@@ -206,13 +210,6 @@ pub use nitori_sync::RefCellSynchronization;
 type Shared<Z, V> = <Z as Synchronization>::SharedState<V>;
 type Both<T> = BidirectionalStream<<T as Transport>::Receive, <T as Transport>::Send>;
 type Task<F> = Pin<Box<F>>;
-type Result<V, F = !> = core::result::Result<V, SessionError<F>>;
-type Diagnostic<T, Z> = FailureId<TransportError<T>, Z>;
-/// Result of an operation on transport `T` with synchronization family `Z`.
-/// A failure carries the original transport diagnostic when one exists.
-pub type SessionResult<T, Z, V> =
-    core::result::Result<V, SessionError<FailureId<TransportError<T>, Z>>>;
-
 mod control;
 mod data;
 mod driver;
@@ -305,7 +302,7 @@ impl Default for Config {
     }
 }
 mod error;
-pub use error::{FailureId, ProtocolError, SessionError, SetupError, StartError, TransportError};
+pub use error::*;
 /// Completion of a subgroup handed to the driver by finish().
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery<F> {
@@ -313,7 +310,7 @@ pub enum Delivery<F> {
     Committed(mystia_transport::CommittedEnd),
     /// The local deadline was observed first, including simultaneous readiness.
     TimedOut,
-    /// The original transport diagnostic is available via take_failure().
+    /// The original transport diagnostic is retained in the report.
     Failed(F),
 }
 /// Delivery result for a physical stream.
@@ -331,11 +328,11 @@ pub struct DeliveryReport<F> {
 /// Session constructor.
 pub struct Session;
 /// Cloneable application access to a session.
+#[must_use = "retain a handle for application operations"]
 pub struct SessionHandle<T: Transport, C: Clock, Z: Synchronization> {
     io: T,
     clock: C,
     shared: Shared<Z, State<T, C, Z>>,
-    diagnostics: alloc::sync::Arc<()>,
 }
 impl<T: Transport, C: Clock, Z: Synchronization> Clone for SessionHandle<T, C, Z> {
     fn clone(&self) -> Self {
@@ -343,7 +340,6 @@ impl<T: Transport, C: Clock, Z: Synchronization> Clone for SessionHandle<T, C, Z
             io: self.io.clone(),
             clock: self.clock.clone(),
             shared: self.shared.clone(),
-            diagnostics: self.diagnostics.clone(),
         }
     }
 }
@@ -417,7 +413,7 @@ enum Completion<F> {
 struct State<T: Transport, C: Clock, Z: Synchronization> {
     cfg: Config,
     driver_errors: VecDeque<TransportError<T>>,
-    deliveries: VecDeque<DeliveryReport<Diagnostic<T, Z>>>,
+    deliveries: VecDeque<DeliveryReport<SharedTransportError<T>>>,
     setup: Option<Vec<KeyValue>>,
     sent: bool,
     peer_limit: u64,
@@ -440,12 +436,18 @@ struct State<T: Transport, C: Clock, Z: Synchronization> {
     plane: Plane<T, C::Instant, Z>,
     close: Option<(CloseCause, Bytes)>,
     transport_closing: bool,
-    completion: Option<Completion<Diagnostic<T, Z>>>,
+    completion: Option<Completion<SharedTransportError<T>>>,
     driver: Option<Waker>,
     wait: wait::Waiters,
 }
 /// Driver and application handle sharing one session.
-pub type SessionPair<T, C, Z> = (SessionDriver<T, C, Z>, SessionHandle<T, C, Z>);
+#[must_use = "poll the driver while using the session handle"]
+pub struct StartedSession<T: Transport, C: Clock + 'static, Z: Synchronization> {
+    /// Unique polling right for this session.
+    pub driver: SessionDriver<T, C, Z>,
+    /// Application access to the live session.
+    pub handle: SessionHandle<T, C, Z>,
+}
 impl Session {
     /// Start a session over a transport that already negotiated moqt-23 and DATAGRAM.
     /// Choose the synchronization family explicitly for all state and diagnostics.
@@ -454,41 +456,51 @@ impl Session {
         io: T,
         clock: C,
         cfg: Config,
-    ) -> core::result::Result<SessionPair<T, C, Z>, StartError<T::Error>> {
-        Self::validate(&cfg)?;
+    ) -> core::result::Result<StartedSession<T, C, Z>, StartError<T::Error>> {
+        Self::validate(&cfg).map_err(|source| StartError::Setup { source })?;
         io.datagram_limits()
             .map_err(|source| StartError::DatagramSupport { source })?;
-        let setup = setup_bytes(&cfg)?;
+        let setup = setup_bytes(&cfg).map_err(|source| StartError::Setup { source })?;
         Ok(Self::build(io, clock, cfg, setup))
     }
-    fn validate(cfg: &Config) -> Result<()> {
+    fn validate(cfg: &Config) -> Result<(), ConfigError> {
         if cfg.requests == 0 {
-            return Err(SessionError::NoRequests);
+            return Err(ConfigError::NoRequests);
         }
         if cfg.streams == 0 {
-            return Err(SessionError::NoStreams);
+            return Err(ConfigError::NoStreams);
         }
-        if cfg.updates == 0 || cfg.updates > cfg.events {
-            return Err(SessionError::UpdateBudget {
-                updates: cfg.updates,
-                events: cfg.events,
+        if cfg.updates == 0 {
+            return Err(ConfigError::NoUpdates);
+        }
+        if cfg.updates > cfg.events {
+            return Err(ConfigError::UpdateBudget {
+                source: UpdateBudgetError {
+                    updates: cfg.updates,
+                    events: cfg.events,
+                },
             });
         }
         if cfg.waiters == 0 {
-            return Err(SessionError::NoWaiters);
+            return Err(ConfigError::NoWaiters);
         }
         if cfg.message_timeout == 0 {
-            return Err(SessionError::MessageTimeout);
+            return Err(ConfigError::MessageTimeout);
         }
         if cfg.alias_timeout == 0 {
-            return Err(SessionError::AliasTimeout);
+            return Err(ConfigError::AliasTimeout);
         }
-        if cfg.drain_timeout == 0 || cfg.drain_timeout > cfg.max_drain {
-            return Err(SessionError::DrainRange);
+        if cfg.drain_timeout == 0 {
+            return Err(ConfigError::NoDrainTimeout);
+        }
+        if cfg.drain_timeout > cfg.max_drain {
+            return Err(ConfigError::DrainRange);
         }
         if cfg.message_size < 65535 {
-            return Err(SessionError::MessageLimit {
-                limit: cfg.message_size,
+            return Err(ConfigError::MessageLimit {
+                source: MessageLimitError {
+                    limit: cfg.message_size,
+                },
             });
         }
         Ok(())
@@ -498,7 +510,7 @@ impl Session {
         clock: C,
         cfg: Config,
         setup: Bytes,
-    ) -> SessionPair<T, C, Z> {
+    ) -> StartedSession<T, C, Z> {
         let next = Some(RequestId(u64::from(cfg.role == Role::Server)));
         let shared = Z::share(State::<T, C, Z> {
             cfg,
@@ -531,21 +543,21 @@ impl Session {
             driver: None,
             wait: Default::default(),
         });
-        let h = SessionHandle::<T, C, Z> {
-            io,
-            clock,
-            shared,
-            diagnostics: alloc::sync::Arc::new(()),
-        };
-        (SessionDriver::start(h.clone(), setup), h)
+        let h = SessionHandle::<T, C, Z> { io, clock, shared };
+        StartedSession {
+            driver: SessionDriver::start(h.clone(), setup),
+            handle: h,
+        }
     }
 }
 impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
-    fn open(&self) -> SessionResult<T, Z, ()> {
+    fn open(&self) -> Result<(), AdmissionError> {
         if self.transport_closing || self.completion.is_some() || self.close.is_some() {
-            Err(SessionError::Closed)
+            Err(AdmissionError::Closed {
+                source: ClosedError,
+            })
         } else if !self.sent || self.setup.is_none() {
-            Err(SessionError::NotReady)
+            Err(AdmissionError::NotReady)
         } else {
             Ok(())
         }
@@ -553,123 +565,26 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
     fn kick(&mut self, e: &mut Effects<T, Z>) {
         e.wake(self.driver.take())
     }
-    fn protocol_error(&self) -> Option<SessionError<Diagnostic<T, Z>>> {
+    fn protocol_error(&self) -> Option<ProtocolError> {
         match &self.close {
-            Some((CloseCause::Protocol(source), _)) => Some(SessionError::Protocol {
-                source: source.clone(),
-            }),
+            Some((CloseCause::Protocol(source), _)) => Some(source.clone()),
             _ => None,
         }
     }
+    fn record_failure(&mut self, cause: CloseCause) -> bool {
+        if self.completion.is_some() || self.close.is_some() {
+            return false;
+        }
+        self.close = Some((cause, Bytes::new()));
+        true
+    }
     fn fail(&mut self, cause: impl Into<CloseCause>, e: &mut Effects<T, Z>) {
-        if self.completion.is_none() && self.close.is_none() {
-            self.close = Some((cause.into(), Bytes::new()));
+        if self.record_failure(cause.into()) {
             self.kick(e)
         }
     }
 }
 impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
-    /// Read the oldest retained FIN outcome. The last cfg.streams
-    /// observations are retained even after their request is retired.
-    pub fn take_delivery(&self) -> Option<DeliveryReport<Diagnostic<T, Z>>> {
-        self.shared.with(|s| s.deliveries.pop_front())
-    }
-    /// Transfer a specific source once, independently of completion order.
-    pub fn take_failure(&self, id: &Diagnostic<T, Z>) -> Option<TransportError<T>> {
-        id.take(&self.diagnostics)
-    }
-    /// Unsolicited driver diagnostics, including SETUP and physical teardown.
-    /// Retains the latest cfg.streams entries independently of operation errors.
-    pub fn take_driver_failure(&self) -> Option<TransportError<T>> {
-        self.shared.with(|s| s.driver_errors.pop_front())
-    }
-    fn report(&self, source: TransportError<T>) {
-        drop(self.shared.with(|s| {
-            let old = if s.driver_errors.len() >= s.cfg.streams {
-                s.driver_errors.pop_front()
-            } else {
-                None
-            };
-            s.driver_errors.push_back(source);
-            old
-        }))
-    }
-    fn bind(&self, source: TransportError<T>) -> Diagnostic<T, Z> {
-        FailureId::new(self.diagnostics.clone(), source)
-    }
-    fn driver_read(&self, err: <T::Receive as ReceiveStream>::ReadError) -> SessionError<!> {
-        let code = match T::Receive::peer_reset_code(&err) {
-            mystia_transport::Observation::Application(n) => {
-                return SessionError::Stream {
-                    code: StreamCode(n),
-                };
-            }
-            mystia_transport::Observation::Transport { code, .. } => Some(code),
-            _ => None,
-        };
-        self.report(if let Some(code) = code {
-            TransportError::Reset { code, source: err }
-        } else {
-            TransportError::Read(err)
-        });
-        SessionError::Stream {
-            code: StreamCode::CANCELLED,
-        }
-    }
-    fn read_failure(
-        &self,
-        err: <T::Receive as ReceiveStream>::ReadError,
-    ) -> SessionError<Diagnostic<T, Z>> {
-        match T::Receive::peer_reset_code(&err) {
-            mystia_transport::Observation::Application(code) => SessionError::Stream {
-                code: StreamCode(code),
-            },
-            mystia_transport::Observation::Transport { code, .. } => SessionError::TransportReset {
-                code,
-                failure: self.bind(TransportError::Reset { code, source: err }),
-            },
-            _ => SessionError::ReadFailed {
-                failure: self.bind(TransportError::Read(err)),
-            },
-        }
-    }
-    fn write_failure(
-        &self,
-        source: <T::Send as SendStream>::WriteError,
-    ) -> SessionError<Diagnostic<T, Z>> {
-        match T::Send::peer_stop_code(&source) {
-            mystia_transport::Observation::Application(code) => SessionError::Stream {
-                code: StreamCode(code),
-            },
-            mystia_transport::Observation::Transport { code, .. } => SessionError::TransportStop {
-                code,
-                failure: self.bind(TransportError::Stop { code, source }),
-            },
-            _ => SessionError::WriteFailed {
-                failure: self.bind(TransportError::Write(source)),
-            },
-        }
-    }
-    fn open_failure(&self, source: T::Error) -> SessionError<Diagnostic<T, Z>> {
-        SessionError::OpenFailed {
-            failure: self.bind(TransportError::Open(source)),
-        }
-    }
-    fn reset_result(&self, result: core::result::Result<(), <T::Send as SendStream>::WriteError>) {
-        if let Err(source) = result {
-            self.change(|s, e| s.fail(Code::INTERNAL_ERROR, e));
-            self.report(TransportError::ResetSend(source));
-        }
-    }
-    fn stop_result(
-        &self,
-        result: core::result::Result<(), <T::Receive as ReceiveStream>::ReadError>,
-    ) {
-        if let Err(source) = result {
-            self.change(|s, e| s.fail(Code::INTERNAL_ERROR, e));
-            self.report(TransportError::StopReceive(source));
-        }
-    }
     fn change<V>(&self, op: impl FnOnce(&mut State<T, C, Z>, &mut Effects<T, Z>) -> V) -> V {
         let mut effects = Effects::new();
         let (value, _guard, retired) = self.shared.with(|s| {
@@ -688,28 +603,33 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         deadline(&self.clock, self.clock.now(), ms)
     }
     /// Wait for both SETUP messages and return the peer options.
-    pub async fn peer_setup(&self) -> SessionResult<T, Z, Vec<KeyValue>> {
+    pub async fn peer_setup(&self) -> Result<Vec<KeyValue>, WaitError> {
         self.wait_for(Interest::Setup, |s| {
             s.sent.then(|| s.setup.clone()).flatten()
         })
         .await
     }
     /// Wait for the peer's session migration request.
-    pub async fn peer_goaway(&self) -> SessionResult<T, Z, Message> {
+    pub async fn peer_goaway(&self) -> Result<Message, WaitError> {
         self.wait_for(Interest::Goaway, |s| s.goaway.clone()).await
     }
     /// Ask the peer to migrate. Only servers may specify a URI.
-    pub fn send_goaway(&self, uri: Bytes, timeout: u64) -> SessionResult<T, Z, ()> {
+    pub fn send_goaway(&self, uri: Bytes, timeout: u64) -> Result<(), GoawayError> {
         self.change(|s, e| {
-            s.open()?;
-            if s.local_goaway.is_some() || (s.cfg.role == Role::Client && !uri.is_empty()) {
-                return Err(SessionError::MigrationDenied);
+            s.open()
+                .map_err(|source| GoawayError::Admission { source })?;
+            if s.local_goaway.is_some() {
+                return Err(GoawayError::AlreadySent);
+            }
+            if s.cfg.role == Role::Client && !uri.is_empty() {
+                return Err(GoawayError::ClientUri);
             }
             let m = Message::Goaway {
                 uri: uri.clone(),
                 timeout,
             };
-            m.frame(s.peer_limit)?;
+            m.frame(s.peer_limit)
+                .map_err(|source| GoawayError::Wire { source })?;
             s.local_goaway = Some(m);
             s.kick(e);
             Ok(())
@@ -725,48 +645,56 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
     }
     /// Stop admission and wait until shutdown completes. An earlier peer
     /// violation returns its typed cause. Dropping the driver before transport
-    /// completion returns [`SessionError::DriverDropped`], even after a close write.
-    pub async fn close(&self, code: Code, reason: Bytes) -> SessionResult<T, Z, ()> {
+    /// completion returns [`CloseError::DriverDropped`], even after a close write.
+    pub async fn close(
+        &self,
+        code: Code,
+        reason: Bytes,
+    ) -> Result<(), CloseError<SharedTransportError<T>>> {
         if u32::try_from(code.0).is_err() {
-            return Err(SessionError::CloseCode { code });
+            return Err(CloseError::CloseCode {
+                source: CloseCodeError { code },
+            });
         }
         if reason.len() > 1024 {
-            return Err(SessionError::ReasonLength { size: reason.len() });
+            return Err(CloseError::ReasonLength {
+                source: ReasonLengthError { size: reason.len() },
+            });
         }
-        if core::str::from_utf8(&reason).is_err() {
-            return Err(SessionError::ReasonEncoding);
-        }
-        let mut ticket = wait::Ticket {
-            h: self,
-            key: Interest::End,
-            id: None,
-            consumed: false,
-        };
-        poll_fn(|cx| {
-            let mut fresh = Some(cx.waker().clone());
-            self.change(|s, e| {
+        core::str::from_utf8(&reason).map_err(|source| CloseError::ReasonEncoding { source })?;
+        let mut ticket = wait::Ticket::new(self, Interest::End);
+        loop {
+            let mut epoch = 0;
+            let result = self.change(|s, e| {
                 if let Some(completion) = &s.completion {
                     ticket.consumed = true;
                     return Poll::Ready(match completion {
-                        Completion::CloseFailed(failure) => Err(SessionError::CloseFailed {
-                            failure: failure.clone(),
+                        Completion::CloseFailed(failure) => Err(CloseError::CloseFailed {
+                            source: failure.clone(),
                         }),
-                        Completion::DriverDropped => Err(SessionError::DriverDropped),
-                        Completion::TransportEnded => s.protocol_error().map_or(Ok(()), Err),
+                        Completion::DriverDropped => Err(CloseError::DriverDropped),
+                        Completion::TransportEnded => s
+                            .protocol_error()
+                            .map_or(Ok(()), |source| Err(CloseError::Protocol { source })),
                     });
                 }
                 // Reserve the observation before committing shutdown. Dropping
                 // this ticket later withdraws only the observation.
-                s.wait
-                    .register(&mut ticket.id, Interest::End, &mut fresh, s.cfg.waiters, e)?;
+                ticket
+                    .register(s, Interest::End)
+                    .map_err(|source| CloseError::WaitLimit { source })?;
                 if !s.transport_closing && s.close.is_none() {
                     s.close = Some((code.into(), reason.clone()));
                     s.kick(e);
                 }
+                epoch = ticket.generation(s);
                 Poll::Pending
-            })
-        })
-        .await
+            });
+            if let Poll::Ready(v) = result {
+                return v;
+            }
+            ticket.changed(epoch).await;
+        }
     }
 }
 // Armed before leaving an endpoint slot or component tree incomplete.
@@ -802,9 +730,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         self.incoming.clear();
         for (_, b) in self.opened.drain(..) {
             e.reset.push((b.send, signal(StreamCode::SESSION_CLOSED)));
-            e.stop.push((b.receive, signal(StreamCode::SESSION_CLOSED)));
+            e.stop(b.receive, StreamCode::SESSION_CLOSED);
         }
-        e.retired.extend(self.driver.take());
+        e.discard(self.driver.take());
         self.wait.all(e);
     }
 }

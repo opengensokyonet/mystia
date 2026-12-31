@@ -142,25 +142,31 @@ impl<'x, S: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine> DecodeOn<&'x
 #[snafu(module)]
 pub enum ReadEntryError<E, R> {
     /// A previous entry failed. The sequence cannot resume.
+    #[snafu(display("a previous entry failed. The sequence cannot resume"))]
     Poisoned,
     /// Unable to discard an abandoned byte value.
+    #[snafu(display("unable to discard an abandoned byte value"))]
     Skip {
         /// Payload failure.
         source: PayloadError<PoisonableError<E>, u16>,
     },
     /// The source could not determine the end of the sequence.
+    #[snafu(display("the source could not determine the end of the sequence"))]
     Boundary {
         /// Source failure.
         source: PoisonableError<R>,
     },
     /// An interrupted or malformed header.
+    #[snafu(display("an interrupted or malformed header"))]
     Header {
         /// Integer failure.
         source: ReadVarIntError<PoisonableError<E>>,
     },
     /// The delta exceeded the remaining key space.
+    #[snafu(display("the delta exceeded the remaining key space"))]
     DeltaOverflow,
     /// The declared length exceeded 65535.
+    #[snafu(display("the declared length exceeded 65535"))]
     TooLong,
 }
 async fn advance<I, F, M, S>(

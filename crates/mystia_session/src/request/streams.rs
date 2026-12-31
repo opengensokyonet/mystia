@@ -1,10 +1,19 @@
 use super::*;
 use driver::due;
 
-type Accept<T: Transport> = impl Future<Output = core::result::Result<Both<T>, T::Error>>;
-#[define_opaque(Accept)]
+trait AcceptTask<T: Transport> {
+    type Future: Future<Output = core::result::Result<Both<T>, T::Error>>;
+    fn start(io: T) -> Self::Future;
+}
+impl<T: Transport> AcceptTask<T> for () {
+    type Future = impl Future<Output = core::result::Result<Both<T>, T::Error>>;
+    fn start(io: T) -> Self::Future {
+        async move { io.accept_bidirectional().await }
+    }
+}
+type Accept<T> = <() as AcceptTask<T>>::Future;
 fn accept<T: Transport>(io: T) -> Accept<T> {
-    async move { io.accept_bidirectional().await }
+    <() as AcceptTask<T>>::start(io)
 }
 pub(crate) struct Requests<T: Transport, C: Clock> {
     accept: Task<Accept<T>>,
@@ -317,8 +326,13 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                     return Ok(Action::Cancel(StreamCode::CANCELLED));
                 }
             }
-            Poll::Ready(Err(SessionError::Wire { source })) => return Err(source.into()),
-            Poll::Ready(Err(SessionError::Stream { code })) => return Ok(Action::Cancel(code)),
+            Poll::Ready(Err(InputFailure::Size(source))) => {
+                return Err(ProtocolError::FieldSize { source }.into());
+            }
+            Poll::Ready(Err(InputFailure::Wire(source))) => return Err(source.into()),
+            Poll::Ready(Err(InputFailure::Read(ReadError::Stream {
+                source: StreamError { code },
+            }))) => return Ok(Action::Cancel(code)),
             Poll::Ready(Err(_)) => return Ok(Action::Cancel(StreamCode::CANCELLED)),
         }
     }
@@ -366,7 +380,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
     let write_at = h.after(timeout);
     let (phase, finish) = h.change(|s, e| {
         if s.close.is_some() {
-            return Err(Code::INTERNAL_ERROR);
+            return Err(CloseCause::from(Code::INTERNAL_ERROR));
         }
         let r = s.records.get_mut(&id).unwrap();
         if matches!(r.phase, Phase::Cancel(_)) {
@@ -392,8 +406,8 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
             {
                 let code = *code;
                 r.reject_updates(code, &mut s.peer.tokens, &mut e.commands);
-                let mut answer = Command::new::<!>(&failure(code), s.peer_limit)
-                    .map_err(|_| Code::INTERNAL_ERROR)?;
+                let mut answer = Command::new(&failure(code), s.peer_limit)
+                    .map_err(|source| ProtocolError::ControlEncoding { source })?;
                 answer.commit = Commit::Answer;
                 r.updates[0].decision = Decision::Writing;
                 cmd = Some(answer);
@@ -406,8 +420,8 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                 && !p.input.started()
                 && s.resetting == 0
             {
-                let mut done = Command::new::<!>(&r.done(status), s.peer_limit)
-                    .map_err(|_| Code::INTERNAL_ERROR)?;
+                let mut done = Command::new(&r.done(status), s.peer_limit)
+                    .map_err(|source| ProtocolError::ControlEncoding { source })?;
                 done.commit = Commit::Done;
                 cmd = Some(done);
                 r.publication = Publication::Queued(status);
@@ -430,7 +444,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                     Publication::Queued(_) | Publication::Prefix | Publication::Sent
                 )
                 || r.late() && r.authorization == Authorization::Accepted);
-        Ok::<_, Code>((r.phase, finish))
+        Ok::<_, CloseCause>((r.phase, finish))
     })?;
     if let Phase::Cancel(c) = phase {
         return Ok(Action::Cancel(c));

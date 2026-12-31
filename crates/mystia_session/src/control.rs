@@ -5,10 +5,10 @@ use driver::due;
 use mystia_wire::vi64::{VarIntField, decode_prefix};
 use nitori_codec::prelude::*;
 
-pub(super) fn frame<F>(m: &Message, limit: u64) -> Result<Bytes, F> {
+pub(super) fn frame(m: &Message, limit: u64) -> Result<Bytes, WireError> {
     let mut out = Vec::new();
     out.sync_encode_unpin(m.frame(limit)?)
-        .map_err(|_| SessionError::EncodeFrame)?;
+        .expect("validated frame has an exact payload and Vec accepts every byte");
     Ok(out.into())
 }
 pub(super) fn integer(key: u64, n: u64) -> KeyValue {
@@ -87,7 +87,9 @@ fn options(opts: &[KeyValue], server: bool, web: bool) -> core::result::Result<(
     for item in opts {
         if let KeyValue::Bytes(b) = item {
             match item.key() {
-                AUTH_TOKEN => match Token::decode(b.value().clone())? {
+                AUTH_TOKEN => match Token::decode(b.value().clone())
+                    .map_err(|source| SetupError::Token { source })?
+                {
                     Token::Delete(alias) | Token::UseAlias(alias) => {
                         return Err(if server {
                             SetupError::ClientAlias { alias }
@@ -120,7 +122,7 @@ fn options(opts: &[KeyValue], server: bool, web: bool) -> core::result::Result<(
     }
     Ok(())
 }
-pub(super) fn setup_bytes(cfg: &Config) -> Result<Bytes> {
+pub(super) fn setup_bytes(cfg: &Config) -> Result<Bytes, ConfigError> {
     let mut opts = cfg.options.clone();
     if let Some(v) = opts.iter().find(|v| {
         matches!(
@@ -128,10 +130,10 @@ pub(super) fn setup_bytes(cfg: &Config) -> Result<Bytes> {
             MAX_TOKEN_CACHE | MAX_FILTER_RANGES | MAX_UPDATES | CONTROL_LIMIT
         )
     }) {
-        return Err(SessionError::ManagedOption { key: v.key() });
+        return Err(ConfigError::ManagedOption { key: v.key() });
     }
     options(&opts, cfg.role == Role::Client, cfg.web_transport)
-        .map_err(|source| SessionError::LocalSetup { source })?;
+        .map_err(|source| ConfigError::LocalSetup { source })?;
     opts.extend([
         integer(MAX_TOKEN_CACHE, 0),
         integer(MAX_FILTER_RANGES, 0),
@@ -139,16 +141,16 @@ pub(super) fn setup_bytes(cfg: &Config) -> Result<Bytes> {
     ]);
     let mut size = Vec::new();
     size.sync_encode_unpin(VarIntField::from(cfg.message_size))
-        .map_err(|_| SessionError::ControlLimitEncoding)?;
+        .map_err(|source| ConfigError::ControlLimitEncoding { source })?;
     opts.push(
         KeyValue::bytes(
             mystia_wire::kvp::MAX_CONTROL_MESSAGE_SIZE,
             Bytes::from(size),
         )
-        .map_err(|_| SessionError::ControlLimitLength)?,
+        .map_err(|source| ConfigError::ControlLimitLength { source })?,
     );
     opts.sort_by_key(KeyValue::key);
-    frame(&Message::Setup { options: opts }, 65535)
+    frame(&Message::Setup { options: opts }, 65535).map_err(|source| ConfigError::Wire { source })
 }
 
 // A missing count always refers to the current field. Never read past a
@@ -158,6 +160,11 @@ pub(super) struct Input {
     buf: Vec<u8>,
     missing: usize,
 }
+pub(super) enum InputFailure<F> {
+    Read(ReadError<F>),
+    Wire(WireError),
+    Size(core::num::TryFromIntError),
+}
 impl Input {
     pub fn started(&self) -> bool {
         !self.buf.is_empty()
@@ -166,28 +173,27 @@ impl Input {
         &mut self,
         rx: &mut R,
         cx: &mut Context<'_>,
-        mut failed: impl FnMut(R::ReadError) -> SessionError<F>,
-        mut parse: impl FnMut(&[u8]) -> core::result::Result<V, WireError>,
-    ) -> Poll<Result<Option<V>, F>> {
+        mut failed: impl FnMut(R::ReadError) -> ReadError<F>,
+        mut parse: impl FnMut(&mut Vec<u8>) -> core::result::Result<V, WireError>,
+    ) -> Poll<Result<Option<V>, InputFailure<F>>> {
         for _ in 0..64 {
             if self.missing == 0 {
-                match parse(&self.buf) {
+                match parse(&mut self.buf) {
                     Ok(v) => {
                         self.buf = Vec::new();
                         return Poll::Ready(Ok(Some(v)));
                     }
                     Err(WireError::NeedMore { missing }) => {
-                        self.missing =
-                            usize::try_from(missing).map_err(|_| WireError::FieldLengthExceeded)?
+                        self.missing = usize::try_from(missing).map_err(InputFailure::Size)?
                     }
-                    Err(err) => return Poll::Ready(Err(err.into())),
+                    Err(err) => return Poll::Ready(Err(InputFailure::Wire(err))),
                 }
             }
             let mut block = [0; 2048];
             let n = self.missing.min(block.len());
             let Some(seg) =
                 core::task::ready!(Pin::new(&mut *rx).poll_read(cx, &mut &mut block[..n]))
-                    .map_err(&mut failed)?
+                    .map_err(|err| InputFailure::Read(failed(err)))?
             else {
                 return Poll::Ready(Ok(None));
             };
@@ -203,9 +209,10 @@ impl Input {
         rx: &mut R,
         cx: &mut Context<'_>,
         limit: u64,
-        failed: impl FnMut(R::ReadError) -> SessionError<!>,
-    ) -> Poll<Result<Option<DecodedMessage>>> {
-        self.poll(rx, cx, failed, |mut b| {
+        failed: impl FnMut(R::ReadError) -> ReadError<!>,
+    ) -> Poll<Result<Option<DecodedMessage>, InputFailure<!>>> {
+        self.poll(rx, cx, failed, |buf| {
+            let mut b = buf.as_slice();
             let id = decode_prefix(&mut b)?;
             let len = decode_prefix(&mut b)?;
             if len > limit {
@@ -222,27 +229,35 @@ impl Input {
     }
 }
 
-type Watch<W: SendStream> =
-    impl Future<Output = (W, Option<mystia_transport::Observation<W::WriteError>>)>;
-#[define_opaque(Watch)]
-fn watch<W: SendStream>(tx: W, resume: Arc<AtomicBool>) -> Watch<W> {
-    async move {
-        let stop = {
-            let mut stopped = pin!(tx.stopped());
-            poll_fn(|cx| {
-                if let Poll::Ready(signal) = stopped.as_mut().poll(cx) {
-                    return Poll::Ready(Some(signal));
-                }
-                if resume.load(Ordering::Relaxed) {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await
-        };
-        (tx, stop)
+trait WatchTask<W: SendStream> {
+    type Future: Future<Output = (W, Option<mystia_transport::Observation<W::WriteError>>)>;
+    fn start(tx: W, resume: Arc<AtomicBool>) -> Self::Future;
+}
+impl<W: SendStream> WatchTask<W> for () {
+    type Future = impl Future<Output = (W, Option<mystia_transport::Observation<W::WriteError>>)>;
+    fn start(tx: W, resume: Arc<AtomicBool>) -> Self::Future {
+        async move {
+            let stop = {
+                let mut stopped = pin!(tx.stopped());
+                poll_fn(|cx| {
+                    if let Poll::Ready(signal) = stopped.as_mut().poll(cx) {
+                        return Poll::Ready(Some(signal));
+                    }
+                    if resume.load(Ordering::Relaxed) {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await
+            };
+            (tx, stop)
+        }
     }
+}
+type Watch<W> = <() as WatchTask<W>>::Future;
+fn watch<W: SendStream>(tx: W, resume: Arc<AtomicBool>) -> Watch<W> {
+    <() as WatchTask<W>>::start(tx, resume)
 }
 enum SendState<W: SendStream> {
     Writing(W),
@@ -353,10 +368,19 @@ impl<W: SendStream> Output<W> {
         Ok(())
     }
 }
-type Opening<T: Transport> = impl Future<Output = core::result::Result<T::Send, T::Error>>;
-#[define_opaque(Opening)]
+trait OpeningTask<T: Transport> {
+    type Future: Future<Output = core::result::Result<T::Send, T::Error>>;
+    fn start(io: T) -> Self::Future;
+}
+impl<T: Transport> OpeningTask<T> for () {
+    type Future = impl Future<Output = core::result::Result<T::Send, T::Error>>;
+    fn start(io: T) -> Self::Future {
+        async move { io.open_unidirectional().await }
+    }
+}
+type Opening<T> = <() as OpeningTask<T>>::Future;
 fn opening<T: Transport>(io: T) -> Opening<T> {
-    async move { io.open_unidirectional().await }
+    <() as OpeningTask<T>>::start(io)
 }
 pub(super) struct Control<T: Transport, C: Clock> {
     opening: Task<Opening<T>>,
@@ -400,9 +424,14 @@ impl<T: Transport, C: Clock> Control<T, C> {
         cx: &mut Context<'_>,
         next: &mut Option<C::Instant>,
     ) -> core::result::Result<(), CloseCause> {
-        let (timeout, limit, first) = h
-            .shared
-            .with(|s| (s.cfg.message_timeout, s.cfg.message_size, s.setup.is_none()));
+        let (timeout, limit, first, peer_limit) = h.shared.with(|s| {
+            (
+                s.cfg.message_timeout,
+                s.cfg.message_size,
+                s.setup.is_none(),
+                s.peer_limit,
+            )
+        });
         if self.tx.is_none()
             && let Poll::Ready(tx) = self.opening.as_mut().poll(cx)
         {
@@ -418,12 +447,13 @@ impl<T: Transport, C: Clock> Control<T, C> {
                 && tx.bytes.is_empty()
                 && let Some(m) = h.shared.with(|s| s.local_goaway.clone())
             {
-                tx.bytes = frame::<!>(&m, 65535).map_err(|_| Code::INTERNAL_ERROR)?;
+                tx.bytes = frame(&m, peer_limit)
+                    .map_err(|source| ProtocolError::ControlEncoding { source })?;
                 self.write = h.after(timeout);
                 self.goaway = true;
             }
             tx.poll(cx, false, |err| h.report_stop(err))
-                .map_err(|_| Code::CLOSED_CONTROL_STREAM)?;
+                .map_err(|code| ProtocolError::ControlStopped { code })?;
             if tx.bytes.is_empty() && (!self.sent || self.write.is_some()) {
                 self.sent = true;
                 self.write = None;
@@ -449,11 +479,14 @@ impl<T: Transport, C: Clock> Control<T, C> {
                     cx,
                     |source| {
                         h.report(TransportError::Setup(source));
-                        SessionError::Stream {
-                            code: StreamCode::CANCELLED,
+                        ReadError::Stream {
+                            source: StreamError {
+                                code: StreamCode::CANCELLED,
+                            },
                         }
                     },
-                    |mut b| {
+                    |buf| {
+                        let mut b = buf.as_slice();
                         let length = decode_prefix(&mut b)?;
                         if length > 65535 {
                             return Err(WireError::FieldLengthExceeded);
@@ -475,7 +508,10 @@ impl<T: Transport, C: Clock> Control<T, C> {
                         self.read = h.after(timeout)
                     }
                 }
-                Poll::Ready(Err(SessionError::Wire { source })) => return Err(source.into()),
+                Poll::Ready(Err(InputFailure::Wire(source))) => return Err(source.into()),
+                Poll::Ready(Err(InputFailure::Size(source))) => {
+                    return Err(ProtocolError::FieldSize { source }.into());
+                }
                 Poll::Ready(Ok(Some(d))) => {
                     self.read = None;
                     h.change(|s, e| {

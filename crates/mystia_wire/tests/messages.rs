@@ -513,3 +513,24 @@ fn queries_and_output_do_not_require_decoding() {
     };
     assert_eq!(message.frame(3).unwrap().payload.as_ref(), [1, 65, 1]);
 }
+
+#[test]
+fn duplicate_setup_keys_keep_both_error_layers() {
+    use mystia_wire::kvp::SequenceError;
+    use std::error::Error;
+    for key in [4u8, 6] {
+        let frame = [0xaf, 0, 4, key, 0, 0, 1];
+        let Err(error) = ready(read_message(DirectAccess(frame.as_slice()), 65535)) else {
+            panic!("duplicate SETUP key accepted")
+        };
+        let wire = error.source().unwrap().downcast_ref::<WireError>().unwrap();
+        let expected = SequenceError::Duplicate {
+            key: u64::from(key),
+        };
+        assert_eq!(
+            wire.source().unwrap().downcast_ref::<SequenceError>(),
+            Some(&expected)
+        );
+        assert_eq!(wire, &WireError::Sequence { source: expected });
+    }
+}

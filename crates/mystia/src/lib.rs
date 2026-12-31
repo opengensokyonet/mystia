@@ -14,8 +14,7 @@
 //! before stability. Consumer builds require nightly Rust
 //! (`nightly-2026-12-22`): `mystia_wire`, `mystia_transport_memory`, and
 //! `mystia_session` use nightly language features directly
-//! (`impl_trait_in_assoc_type`, plus `const_trait_impl` in `mystia_wire` and
-//! `type_alias_impl_trait` in `mystia_session`), and `mystia_transport`
+//! (`impl_trait_in_assoc_type`, plus `const_trait_impl` in `mystia_wire`), and `mystia_transport`
 //! depends transitively on `nitori_call` and `nitori_io`.
 //!
 //! # Feature flags
@@ -51,7 +50,7 @@
 //!   `Config`, `MemoryTransport`, `MemoryReceive`, `MemorySend`,
 //!   `MemoryDatagrams`, `PeerCode`, `MemoryError`, and `CloseError`.
 //! - `session` (`feature = "session"`): `Session`, `SessionDriver`,
-//!   `SessionHandle`, `SessionPair`, `Config`, `Role`, `Request`, `Track`,
+//!   `SessionHandle`, `StartedSession`, `Config`, `Role`, `Request`, `Track`,
 //!   `Event`, `SubgroupReader`, `SubgroupWriter`, `ObjectPayload`,
 //!   `ObjectPayloadSink`, `Delivery`, `DeliveryReport`, and session error
 //!   types.
@@ -78,7 +77,7 @@
 //! because it requires external `tokio` and `nitori_clock_tokio`
 //! dependencies; see the repository `README.md` for the copy-pasteable
 //! manifest and runnable walkthrough). With
-//! `mystia = { version = "0.1.0-alpha.1", features = ["std", "transport-memory"] }`,
+//! `mystia = { version = "0.1.0-alpha.1", features = ["transport-memory"] }`,
 //! `bytes = "1"`, `nitori_clock_tokio = "0.1.0-alpha.2"`, and
 //! `tokio = { version = "1", features = ["macros", "rt", "time"] }`, this
 //! establishes a client/server MOQT `draft-23` session, drives both
@@ -87,7 +86,7 @@
 //!
 //! ```rust,ignore
 //! use bytes::Bytes;
-//! use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, Track};
+//! use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, StartedSession, Track};
 //! use mystia::transport::SessionEnd;
 //! use mystia::transport_memory::{Config as MemoryConfig, Pair, pair};
 //! use mystia::wire::{
@@ -103,7 +102,7 @@
 //!     let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
 //!     let clock = TokioClock;
 //!
-//!     let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
+//!     let StartedSession { driver: client_driver, handle: client } = Session::new::<RefCellSynchronization, _, _>(
 //!         first,
 //!         clock,
 //!         Config {
@@ -111,7 +110,7 @@
 //!             ..Default::default()
 //!         },
 //!     )?;
-//!     let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
+//!     let StartedSession { driver: server_driver, handle: server } = Session::new::<RefCellSynchronization, _, _>(
 //!         second,
 //!         clock,
 //!         Config {

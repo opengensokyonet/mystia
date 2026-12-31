@@ -8,7 +8,7 @@ enum SendPhase {
 enum Receipt<F> {
     Submitting,
     Waiting,
-    Committed(Result<(), F>),
+    Committed(Result<(), DatagramError<F>>),
     Cancelled,
 }
 struct Out<I, Z: Synchronization, F> {
@@ -74,9 +74,6 @@ impl<I, Z: Synchronization, F> Packets<I, Z, F> {
         }
         self.incoming = kept;
     }
-    pub fn ready(&self) -> bool {
-        self.incoming.iter().any(|p| !p.unknown)
-    }
 }
 impl<T: Transport, I, Z: Synchronization> Plane<T, I, Z> {
     pub(crate) fn withdraw(&mut self, key: SlotId) {
@@ -95,12 +92,20 @@ impl<T: Transport, I, Z: Synchronization> Plane<T, I, Z> {
 impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     /// Submit an object. Dropping the future withdraws a queued packet.
     /// Once a send poll begins its outcome is authoritative. Revoking a queued
-    /// datagram ends only this publication ([`SessionError::PublicationEnded`]).
-    pub fn send_datagram(&self, d: Datagram) -> impl Future<Output = SessionResult<T, Z, ()>> {
+    /// datagram ends only this publication ([`DatagramError::PublicationEnded`]).
+    #[must_use = "poll the future to submit the datagram"]
+    pub fn send_datagram(
+        &self,
+        d: Datagram,
+    ) -> impl Future<Output = Result<(), DatagramError<SharedTransportError<T>>>> {
         let started = self.h.clock.now();
         self.submit(d, started)
     }
-    async fn submit(&self, d: Datagram, started: C::Instant) -> SessionResult<T, Z, ()> {
+    async fn submit(
+        &self,
+        d: Datagram,
+        started: C::Instant,
+    ) -> Result<(), DatagramError<SharedTransportError<T>>> {
         let Datagram::Object {
             track_alias,
             group_id,
@@ -109,80 +114,96 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
             ..
         } = &d
         else {
-            return Err(SessionError::DatagramShape);
+            return Err(DatagramError::DatagramShape);
         };
-        let encoded = d.encode_with_property_size()?;
+        let encoded = d
+            .encode_with_property_size()
+            .map_err(|source| DatagramError::Wire { source })?;
         let bytes = Bytes::from(encoded.value);
         let object = Object::packet(&d).unwrap();
         let timeout = self.h.shared.with(|s| {
-            s.open()?;
+            s.open()
+                .map_err(|source| DatagramError::Admission { source })?;
             let r = s
                 .records
                 .get(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::RequestEnded)?;
+                .ok_or(DatagramError::RequestEnded {
+                    source: RequestEndedError,
+                })?;
             let mut limits = r.sender;
             limits.properties(props);
             let l = limits.combine(r.receiver);
-            Ok::<_, SessionError<Diagnostic<T, Z>>>(smaller(l.object, l.subgroup))
+            Ok::<_, DatagramError<SharedTransportError<T>>>(smaller(l.object, l.subgroup))
         })?;
         let expiry = deadline(&self.h.clock, started, timeout);
         let result = Z::share(Receipt::Waiting);
-        let mut ticket = wait::Ticket {
-            h: &self.h,
-            key: Interest::Opening,
-            id: None,
-            consumed: false,
-        };
-        poll_fn(|cx| {
-            let mut fresh = Some(cx.waker().clone());
-            self.h.change(|s, e| {
+        let mut submitted = false;
+        let mut ticket = wait::Ticket::new(&self.h, Interest::Opening);
+        loop {
+            let mut epoch = 0;
+            let result = self.h.change(|s, e| {
                 if let Some(v) = result.with(|r| match r {
                     Receipt::Committed(v) => Some(v.clone()),
-                    Receipt::Cancelled => Some(Err(SessionError::PublicationEnded)),
+                    Receipt::Cancelled => Some(Err(DatagramError::PublicationEnded {
+                        source: PublicationEndedError,
+                    })),
                     Receipt::Waiting | Receipt::Submitting => None,
                 }) {
                     ticket.consumed = true;
                     return Poll::Ready(v);
                 }
                 if !result.with(|v| matches!(v, Receipt::Submitting)) {
-                    s.open()?;
+                    s.open()
+                        .map_err(|source| DatagramError::Admission { source })?;
                 }
-                if ticket.id.is_none() {
+                if !submitted {
                     let r = s
                         .records
                         .get(&self.id)
                         .filter(|r| r.generation == self.generation)
-                        .ok_or(SessionError::RequestEnded)?;
+                        .ok_or(DatagramError::RequestEnded {
+                            source: RequestEndedError,
+                        })?;
                     if !r.publishing() {
-                        return Poll::Ready(Err(SessionError::NotPublishing));
+                        return Poll::Ready(Err(DatagramError::NotPublishing {
+                            source: NotPublishingError,
+                        }));
                     }
                     if r.alias != Some(TrackAlias(*track_alias)) {
-                        return Poll::Ready(Err(SessionError::AliasMismatch));
+                        return Poll::Ready(Err(DatagramError::AliasMismatch));
                     }
                     if !r.allows(*group_id, *object_id) {
-                        return Poll::Ready(Err(SessionError::OutsideRange));
+                        return Poll::Ready(Err(DatagramError::OutsideRange {
+                            source: OutsideRangeError,
+                        }));
                     }
-                    s.cfg.check_property_size(encoded.property_size)?;
-                    s.facts(self.id, object, false)?;
+                    s.cfg
+                        .check_property_size(encoded.property_size)
+                        .map_err(|source| DatagramError::PropertyLimit { source })?;
+                    s.facts(self.id, object, false)
+                        .map_err(|source| DatagramError::Track { source })?;
                     let q = &s.plane.packets.out;
                     if q.len() >= s.cfg.datagrams {
-                        return Poll::Ready(Err(SessionError::DatagramLimit));
+                        return Poll::Ready(Err(DatagramError::DatagramLimit));
                     }
-                    let fixed = core::mem::size_of::<Out<C::Instant, Z, Diagnostic<T, Z>>>();
+                    let fixed = core::mem::size_of::<Out<C::Instant, Z, SharedTransportError<T>>>();
                     if q.iter()
                         .map(|p| p.bytes.len())
                         .chain(core::iter::once(bytes.len()))
                         .try_fold(0usize, |a, n| a.checked_add(n)?.checked_add(fixed))
                         .is_none_or(|n| n > s.cfg.datagram_bytes)
                     {
-                        return Poll::Ready(Err(SessionError::DatagramBytes));
+                        return Poll::Ready(Err(DatagramError::DatagramBytes));
                     }
                     let id = SlotId(s.plane.next);
-                    let next = id.0.checked_add(1).ok_or(SessionError::Exhausted)?;
-                    ticket.key = Interest::Send(id);
-                    s.wait
-                        .register(&mut ticket.id, ticket.key, &mut fresh, s.cfg.waiters, e)?;
+                    let next = id.0.checked_add(1).ok_or(DatagramError::Exhausted {
+                        source: ExhaustedError,
+                    })?;
+                    ticket
+                        .register(s, Interest::Send(id))
+                        .map_err(|source| DatagramError::WaitLimit { source })?;
+                    submitted = true;
                     s.plane.next = next;
                     s.plane.packets.out.push_back(Out {
                         id,
@@ -194,19 +215,20 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                         result: result.clone(),
                     });
                     s.kick(e)
-                } else {
-                    s.wait
-                        .register(&mut ticket.id, ticket.key, &mut fresh, s.cfg.waiters, e)?;
                 }
+                epoch = ticket.generation(s);
                 Poll::Pending
-            })
-        })
-        .await
+            });
+            if let Poll::Ready(v) = result {
+                return v;
+            }
+            ticket.changed(epoch).await;
+        }
     }
 }
 impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
     /// Receive a validated object datagram on a known alias.
-    pub async fn receive_datagram(&self) -> SessionResult<T, Z, Datagram> {
+    pub async fn receive_datagram(&self) -> Result<Datagram, WaitError> {
         self.wait_for(Interest::Packet, |s| {
             let q = &mut s.plane.packets.incoming;
             let i = q.iter().position(|p| !p.unknown)?;
@@ -229,8 +251,10 @@ impl<T: Transport, C: Clock> Data<T, C> {
             s.plane.packets.out.retain(|p| {
                 if due(p.expiry, now, next) {
                     p.result.with(|r| {
-                        *r = Receipt::Committed(Err(SessionError::Stream {
-                            code: StreamCode::DELIVERY_TIMEOUT,
+                        *r = Receipt::Committed(Err(DatagramError::Stream {
+                            source: StreamError {
+                                code: StreamCode::DELIVERY_TIMEOUT,
+                            },
                         }))
                     });
                     s.wait.signal(Interest::Send(p.id), e);
@@ -295,10 +319,7 @@ impl<T: Transport, C: Clock> Data<T, C> {
                     if known && !s.observe_packet(&packet, e) {
                         return;
                     }
-                    if s.cfg
-                        .check_property_size::<!>(decoded.property_size)
-                        .is_err()
-                    {
+                    if s.cfg.check_property_size(decoded.property_size).is_err() {
                         return;
                     }
                     let Some(charge) = properties
@@ -348,11 +369,15 @@ impl<T: Transport, C: Clock> Data<T, C> {
             }) || due(p.expiry, now, next)
             {
                 let error = if due(p.expiry, now, next) {
-                    SessionError::Stream {
-                        code: StreamCode::DELIVERY_TIMEOUT,
+                    DatagramError::Stream {
+                        source: StreamError {
+                            code: StreamCode::DELIVERY_TIMEOUT,
+                        },
                     }
                 } else {
-                    SessionError::NotPublishing
+                    DatagramError::NotPublishing {
+                        source: NotPublishingError,
+                    }
                 };
                 p.result.with(|v| *v = Receipt::Committed(Err(error)));
                 s.wait.signal(Interest::Send(p.id), e);
@@ -361,8 +386,11 @@ impl<T: Transport, C: Clock> Data<T, C> {
                 return None;
             }
             let Some(count) = s.records.get(&owner)?.in_flight.checked_add(1) else {
-                p.result
-                    .with(|v| *v = Receipt::Committed(Err(SessionError::Exhausted)));
+                p.result.with(|v| {
+                    *v = Receipt::Committed(Err(DatagramError::Exhausted {
+                        source: ExhaustedError,
+                    }))
+                });
                 s.wait.signal(Interest::Send(p.id), e);
                 s.plane.packets.out.pop_front();
                 s.kick(e);
@@ -373,7 +401,9 @@ impl<T: Transport, C: Clock> Data<T, C> {
                 Ok(v) => v,
                 Err(error) => {
                     let p = s.plane.packets.out.pop_front()?;
-                    p.result.with(|v| *v = Receipt::Committed(Err(error)));
+                    p.result.with(|v| {
+                        *v = Receipt::Committed(Err(DatagramError::Track { source: error }))
+                    });
                     s.wait.signal(Interest::Send(p.id), e);
                     s.kick(e);
                     return None;
@@ -397,14 +427,14 @@ impl<T: Transport, C: Clock> Data<T, C> {
                 match <T::Datagrams as Receiver>::Family::poll_send_item(pin!(tx), cx, &mut slot) {
                     Poll::Pending => None,
                     Poll::Ready(Ok(Some(_))) => Some(Ok(())),
-                    Poll::Ready(Ok(None)) => Some(Err(SessionError::DatagramEnded)),
+                    Poll::Ready(Ok(None)) => Some(Err(DatagramError::DatagramEnded)),
                     Poll::Ready(Err(source)) => {
                         let kind = T::classify_datagram_error(&source);
                         let failure = h.bind(TransportError::Datagram(source));
-                        Some(Err(SessionError::DatagramSend {
+                        Some(Err(DatagramError::DatagramSend {
                             kind,
                             size,
-                            failure,
+                            source: failure,
                         }))
                     }
                 };
@@ -430,7 +460,11 @@ impl<T: Transport, C: Clock> Data<T, C> {
                     *r = match outcome.take() {
                         Some(v) => Receipt::Committed(v),
                         None if p.phase == SendPhase::Cancelled => Receipt::Cancelled,
-                        None => Receipt::Committed(Err(SessionError::Closed)),
+                        None => Receipt::Committed(Err(DatagramError::Admission {
+                            source: AdmissionError::Closed {
+                                source: ClosedError,
+                            },
+                        })),
                     }
                 });
                 retired = Some(p.result);

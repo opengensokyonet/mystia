@@ -1,41 +1,18 @@
 use super::*;
 use data::Position;
-// Declared before taking an endpoint. Returning a poll or unwinding drops
-// any detached endpoint before allowing a concurrent DONE to pass.
-struct Loan<'a, T: Transport, C: Clock, Z: Synchronization> {
-    h: &'a SessionHandle<T, C, Z>,
-    owner: RequestId,
-}
-impl<'a, T: Transport, C: Clock, Z: Synchronization> Loan<'a, T, C, Z> {
-    fn acquire(h: &'a SessionHandle<T, C, Z>, owner: RequestId) -> SessionResult<T, Z, Self> {
-        h.shared.with(|s| {
-            s.open()?;
-            let r = s
-                .records
-                .get_mut(&owner)
-                .ok_or(SessionError::RequestEnded)?;
-            r.in_flight = r.in_flight.checked_add(1).ok_or(SessionError::Exhausted)?;
-            Ok(Self { h, owner })
-        })
-    }
-}
-impl<T: Transport, C: Clock, Z: Synchronization> Drop for Loan<'_, T, C, Z> {
-    fn drop(&mut self) {
-        self.h.change(|s, e| {
-            if let Some(r) = s.records.get_mut(&self.owner) {
-                r.in_flight -= 1;
-                if r.in_flight == 0 && r.phase == Phase::Finishing {
-                    s.kick(e)
-                }
-            }
-        })
-    }
-}
+type WriteResult<T, V> = Result<V, WriteError<SharedTransportError<T>>>;
+type ObjectResult<T, V> = Result<V, ObjectWriteError<SharedTransportError<T>>>;
+type OpenResult<T, C, Z> =
+    Result<SubgroupWriter<T, C, Z>, OpenSubgroupError<SharedTransportError<T>>>;
+mod loan;
+use loan::{Loan, LoanError};
+
 /// Revocable sending end. An unfinished writer resets the stream on drop.
+#[must_use = "finish the subgroup or dropping it aborts the stream"]
 pub struct SubgroupWriter<T: Transport, C: Clock, Z: Synchronization> {
     pub(super) h: SessionHandle<T, C, Z>,
     pub(super) key: SlotId,
-    terminal: Terminal<Z, Diagnostic<T, Z>>,
+    terminal: Terminal<Z, WriteError<SharedTransportError<T>>>,
     cursor: Cursor,
     pub(super) view: DirectAccess<StreamView>,
     pub(super) header: SubgroupHeader,
@@ -46,33 +23,35 @@ pub struct SubgroupWriter<T: Transport, C: Clock, Z: Synchronization> {
 }
 impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     /// Open one subgroup for this publication. The alias must match this request.
-    /// Revocation while waiting for credit returns [`SessionError::PublicationEnded`].
-    /// A temporary pause returns [`SessionError::NotPublishing`].
-    pub async fn open_subgroup(
-        &self,
-        header: SubgroupHeader,
-    ) -> SessionResult<T, Z, SubgroupWriter<T, C, Z>> {
+    /// Revocation while waiting for credit returns [`OpenSubgroupError::PublicationEnded`].
+    /// A temporary pause returns [`OpenSubgroupError::NotPublishing`].
+    pub async fn open_subgroup(&self, header: SubgroupHeader) -> OpenResult<T, C, Z> {
         let explicit = match header.subgroup_id {
             SubgroupId::Zero => Some(0),
             SubgroupId::Explicit(n) => Some(n),
             SubgroupId::FirstObject => None,
         };
         let check = |s: &mut State<T, C, Z>| {
-            s.open()?;
+            s.open()
+                .map_err(|source| OpenSubgroupError::Admission { source })?;
             let r = s
                 .records
                 .get(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::RequestEnded)?;
+                .ok_or(OpenSubgroupError::RequestEnded {
+                    source: RequestEndedError,
+                })?;
             if !r.publishing() || r.alias != Some(TrackAlias(header.track_alias)) {
-                return Err(SessionError::NotPublishing);
+                return Err(OpenSubgroupError::NotPublishing {
+                    source: NotPublishingError,
+                });
             }
             let sender = if header.first_object {
                 r.sender
             } else {
                 explicit
                     .and_then(|n| s.subgroup_overrides(self.id, header.group_id, n))
-                    .ok_or(SessionError::FirstObject)?
+                    .ok_or(OpenSubgroupError::FirstObject)?
                     .resolve(r.sender)
             };
             Ok((sender, header.priority.unwrap_or(r.priority)))
@@ -83,14 +62,18 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                     .completed
                     .contains(&(header.group_id, n))
             }) {
-                return Err(SessionError::DuplicateSubgroup);
+                return Err(OpenSubgroupError::DuplicateSubgroup {
+                    source: DuplicateSubgroupError,
+                });
             }
             if explicit.is_some()
                 && s.plane.writers.values().any(|v| {
                     v.owner == self.id && v.group == header.group_id && v.subgroup == explicit
                 })
             {
-                return Err(SessionError::DuplicateSubgroup);
+                return Err(OpenSubgroupError::DuplicateSubgroup {
+                    source: DuplicateSubgroupError,
+                });
             }
             Ok(())
         };
@@ -108,19 +91,27 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 .filter(|r| r.generation == self.generation)
             {
                 Some(r) if r.publishing() => None,
-                Some(r) if r.live() && r.paused => Some(SessionError::NotPublishing),
-                _ => Some(SessionError::PublicationEnded),
+                Some(r) if r.live() && r.paused => Some(OpenSubgroupError::NotPublishing {
+                    source: NotPublishingError,
+                }),
+                _ => Some(OpenSubgroupError::PublicationEnded {
+                    source: PublicationEndedError,
+                }),
             }
         }));
         let (opening_loan, opened) = poll_fn(|cx| {
             if let Poll::Ready(result) = revoked.as_mut().poll(cx) {
-                return Poll::Ready(Err(result?));
+                return Poll::Ready(Err(
+                    result.map_err(|source| OpenSubgroupError::Wait { source })?
+                ));
             }
-            let loan = Loan::acquire(&self.h, self.id)?;
+            let loan = Loan::acquire(&self.h, self.id).map_err(LoanError::opening)?;
             self.h.shared.with(check)?;
             opening.as_mut().poll(cx).map(|v| {
                 v.map(|tx| (loan, tx))
-                    .map_err(|source| self.h.open_failure(source))
+                    .map_err(|source| OpenSubgroupError::OpenFailed {
+                        source: self.h.bind(TransportError::Open(source)),
+                    })
             })
         })
         .await?;
@@ -139,11 +130,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                     .max_by_key(|(_, w)| w.slot.priority)
                     .unwrap();
                 if old.slot.priority < priority {
-                    return Err(SessionError::StreamLimit);
+                    return Err(OpenSubgroupError::StreamLimit);
                 }
                 p.reset(id, StreamCode::EXCESSIVE_LOAD, e);
             }
-            let key = p.allocate()?;
+            let key = p
+                .allocate()
+                .map_err(|source| OpenSubgroupError::Exhausted { source })?;
             let slot = Slot::new(
                 tx.take().expect("single transfer of newly opened writer"),
                 priority,
@@ -186,7 +179,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
             complete: false,
             subgroup: explicit,
         };
-        w.raw(Bytes::from(header.encode())).await?;
+        w.raw(Bytes::from(header.encode()))
+            .await
+            .map_err(|source| OpenSubgroupError::Header { source })?;
         Ok(w)
     }
 }
@@ -203,15 +198,20 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
         &mut self,
         cx: &mut Context<'_>,
         bytes: &mut B,
-    ) -> Poll<SessionResult<T, Z, Option<WriteSegment<()>>>> {
+    ) -> Poll<WriteResult<T, Option<WriteSegment<()>>>> {
         let (target, relay) = data::Registration::pair(cx);
         let mut fresh = Some(target);
         let cx = &mut Context::from_waker(&relay);
         let now = self.h.clock.now();
-        let _loan = Loan::acquire(&self.h, self.owner)
-            .map_err(|err| self.terminal.0.with(|t| t.clone()).unwrap_or(err))?;
+        let _loan = Loan::acquire(&self.h, self.owner).map_err(|err| {
+            self.terminal
+                .0
+                .with(|t| t.clone())
+                .unwrap_or_else(|| err.writing())
+        })?;
         let (mut tx, reservation) = self.h.change(|s, e| {
-            s.open()?;
+            s.open()
+                .map_err(|source| WriteError::Admission { source })?;
             let w = s
                 .plane
                 .writers
@@ -226,16 +226,28 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
                     StreamCode::CANCELLED
                 };
                 s.plane.reset(self.key, code, e);
-                return Err(SessionError::Stream { code });
+                return Err(WriteError::Stream {
+                    source: StreamError { code },
+                });
             }
             let reservation = match w.position {
-                Position::Excluded => return Err(SessionError::OutsideRange),
+                Position::Excluded => {
+                    return Err(WriteError::OutsideRange {
+                        source: OutsideRangeError,
+                    });
+                }
                 Position::Start(o) | Position::Prefix(o)
                     if !s.records[&self.owner].allows(w.group, o.location.object) =>
                 {
-                    return Err(SessionError::OutsideRange);
+                    return Err(WriteError::OutsideRange {
+                        source: OutsideRangeError,
+                    });
                 }
-                Position::Start(o) => Some((o, s.reserve_object(self.owner, o)?)),
+                Position::Start(o) => Some((
+                    o,
+                    s.reserve_object(self.owner, o)
+                        .map_err(|source| WriteError::Track { source })?,
+                )),
                 _ => None,
             };
             let w = s.plane.writers.get_mut(&self.key).unwrap();
@@ -285,12 +297,12 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
         }
         result
     }
-    async fn raw(&mut self, mut b: Bytes) -> SessionResult<T, Z, ()> {
+    async fn raw(&mut self, mut b: Bytes) -> WriteResult<T, ()> {
         let _wait = Registration::new(&self.h, self.key, true);
         while !b.is_empty() {
             poll_fn(|cx| self.write(cx, &mut b))
                 .await?
-                .ok_or(SessionError::WriterEnded)?;
+                .ok_or(WriteError::WriterEnded)?;
         }
         Ok(())
     }
@@ -302,15 +314,15 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
             }
         })
     }
-    fn ensure_writable(&self) -> SessionResult<T, Z, ()> {
+    fn ensure_writable(&self) -> WriteResult<T, ()> {
         if self.complete {
-            return Err(SessionError::WriterEnded);
+            return Err(WriteError::WriterEnded);
         }
         if let Some(err) = self.terminal.0.with(|t| t.clone()) {
             return Err(err);
         }
         if self.cursor.remaining != 0 {
-            return Err(SessionError::PayloadLength);
+            return Err(WriteError::PayloadLength);
         }
         Ok(())
     }
@@ -324,10 +336,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
     }
     /// Submit a complete head and begin its delivery clock immediately.
     /// Dropping the returned sink with bytes outstanding resets this subgroup.
+    #[must_use = "poll the future to send the object header"]
     pub fn begin(
         &mut self,
         head: ObjectHead,
-    ) -> impl Future<Output = SessionResult<T, Z, ObjectPayloadSink<&mut Self>>> {
+    ) -> impl Future<Output = ObjectResult<T, ObjectPayloadSink<&mut Self>>> {
         let at = self.h.clock.now();
         async move {
             let host = Begin(head, at).encode_into(self).await?;
@@ -336,23 +349,29 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
     }
     /// Send a complete object from any contiguous or segmented byte buffer.
     /// Cancelling after any header progress resets an unfinished object stream.
+    #[must_use = "poll the future to send the complete object"]
     pub fn object(
         &mut self,
         head: ObjectHead,
         mut payload: impl Buf,
-    ) -> impl Future<Output = SessionResult<T, Z, ()>> {
+    ) -> impl Future<Output = ObjectResult<T, ()>> {
         let length = head.length;
         let start = self.begin(head);
         async move {
             if length != payload.remaining() as u64 {
-                return Err(SessionError::PayloadLength);
+                return Err(ObjectWriteError::Write {
+                    source: WriteError::PayloadLength,
+                });
             }
             let mut sink = start.await?;
             let _wait = Registration::new(&sink.0.0.h, sink.0.0.key, true);
             while payload.has_remaining() {
                 poll_fn(|cx| Pin::new(&mut sink).poll_write(cx, &mut payload, &()))
-                    .await?
-                    .ok_or(SessionError::WriterEnded)?;
+                    .await
+                    .map_err(|source| ObjectWriteError::Write { source })?
+                    .ok_or(ObjectWriteError::Write {
+                        source: WriteError::WriterEnded,
+                    })?;
             }
             Ok(())
         }
@@ -360,13 +379,18 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
     /// Submit FIN and transfer ACK observation and timeout enforcement to the driver.
     /// A busy track leaves the writer open for retry. After success the
     /// writer is closed and the driver owns the endpoint.
-    pub fn finish(&mut self) -> SessionResult<T, Z, ()> {
+    pub fn finish(&mut self) -> WriteResult<T, ()> {
         self.ensure_writable()?;
         let now = self.h.clock.now();
-        let _loan = Loan::acquire(&self.h, self.owner)
-            .map_err(|err| self.terminal.0.with(|t| t.clone()).unwrap_or(err))?;
+        let _loan = Loan::acquire(&self.h, self.owner).map_err(|err| {
+            self.terminal
+                .0
+                .with(|t| t.clone())
+                .unwrap_or_else(|| err.writing())
+        })?;
         let (mut tx, ms, reservation, final_object) = self.h.shared.with(|s| {
-            s.open()?;
+            s.open()
+                .map_err(|source| WriteError::Admission { source })?;
             let w = s
                 .plane
                 .writers
@@ -397,9 +421,10 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
                 .subgroup;
             let reservation = final_object
                 .map(|o| s.reserve_object(self.owner, o))
-                .transpose()?;
+                .transpose()
+                .map_err(|source| WriteError::Track { source })?;
             let w = s.plane.writers.get_mut(&self.key).unwrap();
-            Ok::<_, SessionError<Diagnostic<T, Z>>>((
+            Ok::<_, WriteError<SharedTransportError<T>>>((
                 w.slot
                     .io
                     .take()
@@ -485,15 +510,18 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
     EncodeOn<&'x mut &'a mut SubgroupWriter<T, C, Z>> for Begin<C::Instant>
 {
     type Output = Host<&'a mut SubgroupWriter<T, C, Z>>;
-    type Error = SessionError<Diagnostic<T, Z>>;
+    type Error = ObjectWriteError<SharedTransportError<T>>;
     type Encoded = MaybeKeepsIo<Self::Output>;
-    type EncodingOn = impl Future<Output = SessionResult<T, Z, Self::Encoded>>;
+    type EncodingOn = impl Future<Output = ObjectResult<T, Self::Encoded>>;
     fn encode_on(self, io: &'x mut &'a mut SubgroupWriter<T, C, Z>) -> Self::EncodingOn {
         async move {
-            io.ensure_writable()?;
+            io.ensure_writable()
+                .map_err(|source| ObjectWriteError::Write { source })?;
             let Begin(head, at) = self;
             let c = &io.cursor;
-            let encoded = head.encode_with_property_size(io.header.properties, c.previous)?;
+            let encoded = head
+                .encode_with_property_size(io.header.properties, c.previous)
+                .map_err(|source| ObjectWriteError::Wire { source })?;
             let bytes = encoded.value;
             // §5.2 shares only explicit first-object properties across subscriptions.
             let overrides = if c.previous.is_none() && io.header.first_object {
@@ -513,25 +541,43 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
             let receiver =
                 io.h.shared
                     .with(|s| s.records.get(&io.owner).map(|r| r.receiver))
-                    .ok_or_else(|| ended(&io.terminal))?;
+                    .ok_or_else(|| ObjectWriteError::Write {
+                        source: ended(&io.terminal),
+                    })?;
             let expires = deadline(&io.h.clock, at, sender.combine(receiver).object);
             let group = io.header.group_id;
             let subgroup = io.subgroup.or(Some(head.object_id));
             let first = c.previous.is_none();
             io.h.change(|s, e| {
-                s.open()?;
-                s.cfg.check_property_size(encoded.property_size)?;
+                s.open().map_err(|source| ObjectWriteError::Write {
+                    source: WriteError::Admission { source },
+                })?;
+                s.cfg
+                    .check_property_size(encoded.property_size)
+                    .map_err(|source| ObjectWriteError::PropertyLimit { source })?;
                 let w = s
                     .plane
                     .writers
                     .get(&io.key)
-                    .ok_or_else(|| ended(&io.terminal))?;
-                let r = s.records.get(&io.owner).ok_or(SessionError::RequestEnded)?;
+                    .ok_or_else(|| ObjectWriteError::Write {
+                        source: ended(&io.terminal),
+                    })?;
+                let r = s.records.get(&io.owner).ok_or(ObjectWriteError::Write {
+                    source: WriteError::RequestEnded {
+                        source: RequestEndedError,
+                    },
+                })?;
                 if first && subgroup.is_some_and(|n| r.completed.contains(&(group, n))) {
-                    return Err(SessionError::DuplicateSubgroup);
+                    return Err(ObjectWriteError::DuplicateSubgroup {
+                        source: DuplicateSubgroupError,
+                    });
                 }
                 if !r.allows(group, head.object_id) {
-                    return Err(SessionError::OutsideRange);
+                    return Err(ObjectWriteError::Write {
+                        source: WriteError::OutsideRange {
+                            source: OutsideRangeError,
+                        },
+                    });
                 }
                 if s.plane.writers.iter().any(|(&key, w)| {
                     key != io.key
@@ -539,7 +585,9 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
                         && w.group == group
                         && w.subgroup == subgroup
                 }) {
-                    return Err(SessionError::DuplicateSubgroup);
+                    return Err(ObjectWriteError::DuplicateSubgroup {
+                        source: DuplicateSubgroupError,
+                    });
                 }
                 let object = data::Object {
                     gaps: data::Gaps::read(&head.properties),
@@ -554,7 +602,10 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
                     group_end: false,
                     fin: false,
                 };
-                s.facts(io.owner, object, false)?;
+                s.facts(io.owner, object, false)
+                    .map_err(|source| ObjectWriteError::Write {
+                        source: WriteError::Track { source },
+                    })?;
                 let w = s.plane.writers.get_mut(&io.key).unwrap();
                 w.expires = expires;
                 w.position = Position::Start(object);
@@ -572,8 +623,11 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
             };
             while !guard.bytes.is_empty() {
                 poll_fn(|cx| io.write(cx, &mut guard.bytes))
-                    .await?
-                    .ok_or(SessionError::WriterEnded)?;
+                    .await
+                    .map_err(|source| ObjectWriteError::Write { source })?
+                    .ok_or(ObjectWriteError::Write {
+                        source: WriteError::WriterEnded,
+                    })?;
             }
             guard.complete = true;
             io.sender = sender;
@@ -599,6 +653,7 @@ impl<S> MapIo for Host<S> {
 /// Bounded streaming sink supporting nitori_io writes and codec payloads.
 /// Dropping an incomplete sink resets the physical subgroup. Cancelling a
 /// single write while retaining the sink leaves the remaining payload writable.
+#[must_use = "write the full payload or dropping the sink aborts the stream"]
 pub struct ObjectPayloadSink<S>(pub(super) Host<S>, fn(&mut S));
 impl<S> Drop for ObjectPayloadSink<S> {
     fn drop(&mut self) {
@@ -607,7 +662,7 @@ impl<S> Drop for ObjectPayloadSink<S> {
 }
 
 impl<T: Transport, C: Clock, Z: Synchronization> Write<()> for Host<&mut SubgroupWriter<T, C, Z>> {
-    type Error = SessionError<Diagnostic<T, Z>>;
+    type Error = WriteError<SharedTransportError<T>>;
     type Report = ();
     fn poll_write<'v, B: Buf + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'v>>,
@@ -620,7 +675,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Write<()> for Host<&mut Subgrou
     {
         let io = &mut *host.get_pin_mut().get_mut().0;
         if src.remaining() as u64 > io.cursor.remaining {
-            return Poll::Ready(Err(SessionError::PayloadLength));
+            return Poll::Ready(Err(WriteError::PayloadLength));
         }
         let before = src.remaining();
         let result = io.write(cx, src);
@@ -639,16 +694,16 @@ impl<T: Transport, C: Clock, Z: Synchronization> ObjectPayloadSink<&mut Subgroup
         cx: &mut Context<'_>,
         src: &mut B,
         options: &(),
-    ) -> Poll<SessionResult<T, Z, Option<WriteSegment<()>>>> {
+    ) -> Poll<WriteResult<T, Option<WriteSegment<()>>>> {
         Pin::new(&mut self.get_mut().0).poll_write(cx, src, options)
     }
     /// Send one application chunk, respecting the remaining declared length.
-    pub async fn write(&mut self, mut bytes: Bytes) -> SessionResult<T, Z, ()> {
+    pub async fn write(&mut self, mut bytes: Bytes) -> WriteResult<T, ()> {
         let _wait = Registration::new(&self.0.0.h, self.0.0.key, true);
         while !bytes.is_empty() {
             poll_fn(|cx| Pin::new(&mut *self).poll_write(cx, &mut bytes, &()))
                 .await?
-                .ok_or(SessionError::WriterEnded)?;
+                .ok_or(WriteError::WriterEnded)?;
         }
         Ok(())
     }

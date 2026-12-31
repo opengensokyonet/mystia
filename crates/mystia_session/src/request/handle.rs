@@ -1,5 +1,8 @@
 use super::*;
+type OpenResult<T, C, Z, L> =
+    Result<Request<T, C, Z>, OpenRequestError<SharedTransportError<T>, L>>;
 /// A single request stream. Dropping a live request cancels it.
+#[must_use = "dropping a live request cancels it"]
 pub struct Request<T: Transport, C: Clock, Z: Synchronization> {
     pub(crate) h: SessionHandle<T, C, Z>,
     pub(crate) id: RequestId,
@@ -35,7 +38,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })
     }
     /// Next event, or None after all terminal events were consumed.
-    pub async fn next(&mut self) -> SessionResult<T, Z, Option<Event>> {
+    pub async fn next(&mut self) -> Result<Option<Event>, WaitError> {
         self.h
             .wait_for(Interest::Event(self.id), |s| {
                 let current = s
@@ -65,7 +68,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
             .await
     }
     /// Accept an initial request or the oldest pending update with empty parameters.
-    pub fn accept(&self) -> SessionResult<T, Z, ()> {
+    pub fn accept(&self) -> Result<(), ResponseError> {
         self.respond(vec![], empty())
     }
     /// Respond with SUBSCRIBE_OK or REQUEST_OK, allocating any new alias atomically.
@@ -73,10 +76,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         &self,
         parameters: Vec<Parameter>,
         properties: PropertyIndex,
-    ) -> SessionResult<T, Z, ()> {
+    ) -> Result<(), ResponseError> {
         let mut parameters = parameters;
         self.h.change(|s, e| {
-            s.open()?;
+            s.open()
+                .map_err(|source| ResponseError::Admission { source })?;
             if let Some(r) = s.records.get(&self.id)
                 && r.generation == self.generation
                 && !r.local
@@ -85,13 +89,15 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 && let Err(source) = s.check_alias(a, &r.track)
             {
                 s.fail(source.clone(), e);
-                return Err(SessionError::Protocol { source });
+                return Err(ResponseError::Protocol { source });
             }
             let r = s
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::RequestEnded)?;
+                .ok_or(ResponseError::RequestEnded {
+                    source: RequestEndedError,
+                })?;
             let update = r.phase == Phase::Live
                 && matches!(
                     r.updates.front(),
@@ -101,20 +107,33 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                     })
                 );
             if !update && (r.local || r.phase != Phase::Pending) {
-                return Err(SessionError::NoResponseDue);
+                return Err(ResponseError::NoResponseDue {
+                    source: NoResponseDueError,
+                });
             }
             if r.out.len() >= s.cfg.events {
-                return Err(SessionError::CommandLimit);
+                return Err(ResponseError::CommandLimit {
+                    source: CommandLimitError,
+                });
             }
             if !update && r.publisher {
-                let alias = s.alias.ok_or(SessionError::Exhausted)?.0;
-                r.include_largest(&mut parameters)?;
+                let alias = s
+                    .alias
+                    .ok_or(ResponseError::Exhausted {
+                        source: ExhaustedError,
+                    })?
+                    .0;
+                r.include_largest(&mut parameters)
+                    .map_err(|source| ResponseError::StaleLargest { source })?;
                 let msg = Message::SubscribeOk {
                     alias,
                     parameters: parameters.clone(),
                     properties: Ok(properties.clone()),
                 };
-                r.out.push_back(Command::new(&msg, s.peer_limit)?);
+                r.out.push_back(
+                    Command::new(&msg, s.peer_limit)
+                        .map_err(|source| ResponseError::Wire { source })?,
+                );
                 r.announced(&parameters);
                 r.filter.update(inbound::fields(&r.initial).2, r.largest);
                 r.alias = Some(TrackAlias(alias));
@@ -123,16 +142,19 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 r.priority = data::priority(&properties);
                 r.dynamic = dynamic(&properties);
             } else {
-                if !properties.entries().is_empty()
-                    || !update
-                        && parameters
-                            .iter()
-                            .any(|p| !matches!(p, Parameter::Expires(_)))
+                if !properties.entries().is_empty() {
+                    return Err(ResponseError::Properties);
+                }
+                if !update
+                    && let Some(p) = parameters
+                        .iter()
+                        .find(|p| !matches!(p, Parameter::Expires(_)))
                 {
-                    return Err(SessionError::InvalidResponse);
+                    return Err(ResponseError::Parameter { id: p.id() });
                 }
                 if update && !r.namespace() {
-                    r.include_largest(&mut parameters)?;
+                    r.include_largest(&mut parameters)
+                        .map_err(|source| ResponseError::StaleLargest { source })?;
                 }
                 let mut cmd = Command::new(
                     &Message::RequestOk {
@@ -140,7 +162,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                         properties: Ok(properties.clone()),
                     },
                     s.peer_limit,
-                )?;
+                )
+                .map_err(|source| ResponseError::Wire { source })?;
                 if update {
                     cmd.commit = Commit::Answer;
                     let p = r.updates[0].parameters.clone();
@@ -167,14 +190,17 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })
     }
     /// Reject an initial request or the oldest pending update.
-    pub fn reject(&self, code: RequestCode) -> SessionResult<T, Z, ()> {
+    pub fn reject(&self, code: RequestCode) -> Result<(), RejectError> {
         self.h.change(|s, e| {
-            s.open()?;
+            s.open()
+                .map_err(|source| RejectError::Admission { source })?;
             let r = s
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::RequestEnded)?;
+                .ok_or(RejectError::RequestEnded {
+                    source: RequestEndedError,
+                })?;
             let initial = r.phase == Phase::Pending && !r.local;
             if !(initial
                 || r.phase == Phase::Live
@@ -186,13 +212,16 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                         })
                     ))
             {
-                return Err(SessionError::NoResponseDue);
+                return Err(RejectError::NoResponseDue {
+                    source: NoResponseDueError,
+                });
             }
             if !valid_error(&r.initial, initial, code, r.publisher) {
-                return Err(SessionError::InvalidRejection { code });
+                return Err(RejectError::InvalidRejection { code });
             }
             if initial {
-                r.reject(code, s.peer_limit)?
+                r.reject(code, s.peer_limit)
+                    .map_err(|source| RejectError::Wire { source })?
             } else {
                 r.reject_updates(code, &mut s.peer.tokens, &mut e.commands);
             }
@@ -202,39 +231,49 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })
     }
     /// Reject an unwanted publication and stop all unshared early data.
-    pub fn uninterested(&self) -> SessionResult<T, Z, ()> {
+    pub fn uninterested(&self) -> Result<(), RejectError> {
         if !matches!(
             self.initial,
             Message::Publish { .. } | Message::PublishNamespace { .. }
         ) {
-            return Err(SessionError::NoResponseDue);
+            return Err(RejectError::NoResponseDue {
+                source: NoResponseDueError,
+            });
         }
         if !self.h.shared.with(|s| {
             s.records.get(&self.id).is_some_and(|r| {
                 r.generation == self.generation && !r.local && r.phase == Phase::Pending
             })
         }) {
-            return Err(SessionError::NoResponseDue);
+            return Err(RejectError::NoResponseDue {
+                source: NoResponseDueError,
+            });
         }
         self.reject(RequestCode::UNINTERESTED)
     }
     /// Queue an update with a fresh session request ID.
-    pub fn update(&self, parameters: Vec<Parameter>) -> SessionResult<T, Z, RequestId> {
+    pub fn update(&self, parameters: Vec<Parameter>) -> Result<RequestId, UpdateError> {
         self.h.change(|s, e| {
-            s.open()?;
+            s.open()
+                .map_err(|source| UpdateError::Admission { source })?;
             let r = s
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::RequestEnded)?;
+                .ok_or(UpdateError::RequestEnded {
+                    source: RequestEndedError,
+                })?;
             if !r.live() || r.peer_fin || !can_update(&r.initial, r.local, r.publisher) {
-                return Err(SessionError::UpdateDirection);
+                return Err(UpdateError::UpdateDirection);
             }
             for p in &parameters {
-                r.check_update_parameter(p, r.publisher)?;
+                r.check_update_parameter(p, r.publisher)
+                    .map_err(|source| UpdateError::Rule { source })?;
             }
             if r.out.len() >= s.cfg.events {
-                return Err(SessionError::CommandLimit);
+                return Err(UpdateError::CommandLimit {
+                    source: CommandLimitError,
+                });
             }
             let max = if s.peer_updates == 0 {
                 s.cfg.events as u64
@@ -242,20 +281,28 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 s.peer_updates.min(s.cfg.events as u64)
             };
             if (r.unsent + r.sent.len()) as u64 >= max {
-                return Err(SessionError::UpdateLimit { limit: max });
+                return Err(UpdateError::UpdateLimit { limit: max });
             }
-            let (tokens, ranges) = s.peer.check(
-                &parameters,
-                r.ranges,
-                self.id,
-                s.next.ok_or(SessionError::Exhausted)?,
-            )?;
-            let request_id = s.next.ok_or(SessionError::Exhausted)?;
+            let (tokens, ranges) = s
+                .peer
+                .check(
+                    &parameters,
+                    r.ranges,
+                    self.id,
+                    s.next.ok_or(UpdateError::Exhausted {
+                        source: ExhaustedError,
+                    })?,
+                )
+                .map_err(|source| UpdateError::Parameters { source })?;
+            let request_id = s.next.ok_or(UpdateError::Exhausted {
+                source: ExhaustedError,
+            })?;
             let m = Message::RequestUpdate {
                 request_id: request_id.0,
                 parameters: parameters.clone(),
             };
-            let mut cmd = Command::new(&m, s.peer_limit)?;
+            let mut cmd =
+                Command::new(&m, s.peer_limit).map_err(|source| UpdateError::Wire { source })?;
             cmd.commit = Commit::Update(request_id, parameters.clone());
             r.out.push_back(cmd);
             r.unsent += 1;
@@ -267,31 +314,49 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })
     }
     /// Send a publisher state change without consuming update credit.
-    pub fn notify(&self, parameters: Vec<Parameter>) -> SessionResult<T, Z, ()> {
-        self.queue(Message::PublishStateNotify { parameters })
+    pub fn notify(
+        &self,
+        parameters: Vec<Parameter>,
+    ) -> Result<(), NotificationError<StaleLargestError>> {
+        self.queue(Message::PublishStateNotify { parameters }, |r, p| {
+            r.include_largest(p)
+        })
     }
     /// Initiate migration on a request received from the peer.
-    pub fn send_goaway(&self, uri: Bytes, timeout: u64) -> SessionResult<T, Z, ()> {
-        self.queue(Message::Goaway { uri, timeout })
+    pub fn send_goaway(&self, uri: Bytes, timeout: u64) -> Result<(), NotificationError<!>> {
+        self.queue(Message::Goaway { uri, timeout }, |_, _| Ok(()))
     }
-    fn queue(&self, mut m: Message) -> SessionResult<T, Z, ()> {
+    fn queue<L>(
+        &self,
+        mut m: Message,
+        check: impl FnOnce(&Record<C::Instant, Z>, &mut Vec<Parameter>) -> Result<(), L>,
+    ) -> Result<(), NotificationError<L>> {
         self.h.change(|s, e| {
-            s.open()?;
+            s.open()
+                .map_err(|source| NotificationError::Admission { source })?;
             let r = s
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::RequestEnded)?;
+                .ok_or(NotificationError::RequestEnded {
+                    source: RequestEndedError,
+                })?;
             if !r.live() {
-                return Err(SessionError::PublicationEnded);
+                return Err(NotificationError::PublicationEnded {
+                    source: PublicationEndedError,
+                });
             }
             if r.out.len() >= s.cfg.events {
-                return Err(SessionError::CommandLimit);
+                return Err(NotificationError::CommandLimit {
+                    source: CommandLimitError,
+                });
             }
             if let Message::PublishStateNotify { parameters } = &mut m {
-                r.include_largest(parameters)?;
+                check(r, parameters)
+                    .map_err(|source| NotificationError::StaleLargest { source })?;
             }
-            let cmd = Command::new(&m, s.peer_limit)?;
+            let cmd = Command::new(&m, s.peer_limit)
+                .map_err(|source| NotificationError::Wire { source })?;
             match &m {
                 Message::Goaway { uri, .. }
                     if !r.local
@@ -302,10 +367,10 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                 }
                 Message::PublishStateNotify { parameters } if r.publisher => {
                     if !r.notify_allowed(Notification::Send, Proposer::Publisher, parameters) {
-                        return Err(SessionError::NotificationDenied);
+                        return Err(NotificationError::NotificationDenied);
                     }
                 }
-                _ => return Err(SessionError::NotificationDenied),
+                _ => return Err(NotificationError::NotificationDenied),
             }
             r.out.push_back(cmd);
             if let Message::PublishStateNotify { parameters } = &m {
@@ -320,19 +385,24 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     }
     /// Close outstanding data streams, discard queued datagrams and unwritten
     /// updates, and send PUBLISH_DONE after required replies.
-    pub fn publish_done(&self, status: PublishDoneCode) -> SessionResult<T, Z, ()> {
+    pub fn publish_done(&self, status: PublishDoneCode) -> Result<(), PublishDoneError> {
         self.h.change(|s, e| {
-            s.open()?;
+            s.open()
+                .map_err(|source| PublishDoneError::Admission { source })?;
             let r = s
                 .records
                 .get_mut(&self.id)
                 .filter(|r| r.generation == self.generation)
-                .ok_or(SessionError::RequestEnded)?;
+                .ok_or(PublishDoneError::RequestEnded {
+                    source: RequestEndedError,
+                })?;
             if !r.publisher
                 || !(r.live() || r.local && r.phase == Phase::Pending)
                 || !r.updates.is_empty()
             {
-                return Err(SessionError::PublicationEnded);
+                return Err(PublishDoneError::PublicationEnded {
+                    source: PublicationEndedError,
+                });
             }
             r.withdraw_queued(&mut s.peer.tokens, &mut e.commands);
             r.prepare(status);
@@ -376,13 +446,17 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         &self,
         track: Track,
         parameters: Vec<Parameter>,
-    ) -> SessionResult<T, Z, Request<T, C, Z>> {
-        self.initiate(false, |request_id, _| Message::Subscribe {
-            request_id,
-            namespace: track.namespace,
-            name: track.name,
-            parameters,
-        })
+    ) -> OpenResult<T, C, Z, !> {
+        self.initiate(
+            false,
+            |request_id, _| Message::Subscribe {
+                request_id,
+                namespace: track.namespace,
+                name: track.name,
+                parameters,
+            },
+            |_, _| Ok(()),
+        )
         .await
     }
     /// Offer a publication. Early objects are permitted unless paused.
@@ -391,15 +465,19 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         track: Track,
         parameters: Vec<Parameter>,
         properties: PropertyIndex,
-    ) -> SessionResult<T, Z, Request<T, C, Z>> {
-        self.initiate(true, |request_id, alias| Message::Publish {
-            request_id,
-            namespace: track.namespace,
-            name: track.name,
-            parameters,
-            alias,
-            properties: Ok(properties),
-        })
+    ) -> OpenResult<T, C, Z, StaleLargestError> {
+        self.initiate(
+            true,
+            |request_id, alias| Message::Publish {
+                request_id,
+                namespace: track.namespace,
+                name: track.name,
+                parameters,
+                alias,
+                properties: Ok(properties),
+            },
+            |r, p| r.include_largest(p),
+        )
         .await
     }
     /// Advertise a namespace prefix independently of earlier offers.
@@ -407,31 +485,39 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         &self,
         namespace: Vec<Bytes>,
         parameters: Vec<Parameter>,
-    ) -> SessionResult<T, Z, Request<T, C, Z>> {
-        self.initiate(false, |request_id, _| Message::PublishNamespace {
-            request_id,
-            namespace,
-            parameters,
-        })
+    ) -> OpenResult<T, C, Z, !> {
+        self.initiate(
+            false,
+            |request_id, _| Message::PublishNamespace {
+                request_id,
+                namespace,
+                parameters,
+            },
+            |_, _| Ok(()),
+        )
         .await
     }
-    async fn initiate(
+    async fn initiate<L>(
         &self,
         publish: bool,
         make: impl FnOnce(u64, u64) -> Message,
-    ) -> SessionResult<T, Z, Request<T, C, Z>> {
+        check: impl Fn(&Record<C::Instant, Z>, &mut Vec<Parameter>) -> Result<(), L>,
+    ) -> OpenResult<T, C, Z, L> {
         // Reject locally invalid messages before consuming any transport
         // credit. Rebind both identifiers after a possibly pending open.
         let (id, alias, limit) = self.shared.with(|s| {
-            s.open()?;
+            s.open()
+                .map_err(|source| OpenRequestError::Admission { source })?;
             if s.goaway.is_some() {
-                return Err(SessionError::PeerMigrating);
+                return Err(OpenRequestError::PeerMigrating);
             }
             if s.records.values().filter(|r| r.local).count() >= s.cfg.requests {
-                return Err(SessionError::RequestLimit);
+                return Err(OpenRequestError::RequestLimit);
             }
-            Ok::<_, SessionError<Diagnostic<T, Z>>>((
-                s.next.ok_or(SessionError::Exhausted)?,
+            Ok::<_, OpenRequestError<SharedTransportError<T>, L>>((
+                s.next.ok_or(OpenRequestError::Exhausted {
+                    source: ExhaustedError,
+                })?,
                 s.alias.map(|v| v.0),
                 s.peer_limit,
             ))
@@ -439,55 +525,71 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         let mut m = make(
             id.0,
             if publish {
-                alias.ok_or(SessionError::Exhausted)?
+                alias.ok_or(OpenRequestError::Exhausted {
+                    source: ExhaustedError,
+                })?
             } else {
                 0
             },
         );
         if reserved(inbound::fields(&m).1) {
-            return Err(SessionError::ReservedNamespace);
+            return Err(OpenRequestError::ReservedNamespace);
         }
         if publish {
             let mut preview = Record::<C::Instant, Z>::new(m.clone(), true, Generation(0));
             self.shared.with(|s| s.inherit(&mut preview));
             let mut checked = m.clone();
             if let Message::Publish { parameters, .. } = &mut checked {
-                preview.include_largest(parameters)?;
+                check(&preview, parameters)
+                    .map_err(|source| OpenRequestError::StaleLargest { source })?;
             }
-            checked.frame(limit)?;
+            checked
+                .frame(limit)
+                .map_err(|source| OpenRequestError::Wire { source })?;
         } else {
-            m.frame(limit)?;
+            m.frame(limit)
+                .map_err(|source| OpenRequestError::Wire { source })?;
         }
         self.shared
-            .with(|s| s.peer.check(inbound::fields(&m).2, [0; 5], id, id))?;
+            .with(|s| s.peer.check(inbound::fields(&m).2, [0; 5], id, id))
+            .map_err(|source| OpenRequestError::Parameters { source })?;
         let mut stream = Some({
             let mut opening = pin!(self.io.open_bidirectional());
             let mut revoke =
                 pin!(self.wait_for(Interest::Opening, |s| s.goaway.as_ref().map(|_| ())));
             poll_fn(|cx| {
                 if let Poll::Ready(v) = revoke.as_mut().poll(cx) {
-                    v?;
-                    return Poll::Ready(Err(SessionError::PeerMigrating));
+                    v.map_err(|source| OpenRequestError::Wait { source })?;
+                    return Poll::Ready(Err(OpenRequestError::PeerMigrating));
                 }
                 opening
                     .as_mut()
                     .poll(cx)
-                    .map_err(|source| self.open_failure(source))
+                    .map_err(|source| OpenRequestError::OpenFailed {
+                        source: self.bind(TransportError::Open(source)),
+                    })
             })
             .await?
         });
         let mut h = Some(self.clone());
         let result = self.change(|s, e| {
-            s.open()?;
+            s.open()
+                .map_err(|source| OpenRequestError::Admission { source })?;
             if s.goaway.is_some() {
-                return Err(SessionError::PeerMigrating);
+                return Err(OpenRequestError::PeerMigrating);
             }
             if s.records.values().filter(|r| r.local).count() >= s.cfg.requests {
-                return Err(SessionError::RequestLimit);
+                return Err(OpenRequestError::RequestLimit);
             }
-            let id = s.next.ok_or(SessionError::Exhausted)?;
+            let id = s.next.ok_or(OpenRequestError::Exhausted {
+                source: ExhaustedError,
+            })?;
             let alias = if publish {
-                s.alias.ok_or(SessionError::Exhausted)?.0
+                s.alias
+                    .ok_or(OpenRequestError::Exhausted {
+                        source: ExhaustedError,
+                    })?
+                    .0
             } else {
                 0
             };
@@ -504,16 +606,26 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
                 }
                 _ => unreachable!("only initiating messages are constructed here"),
             }
-            let (tokens, ranges) = s.peer.check(inbound::fields(&m).2, [0; 5], id, id)?;
+            let (tokens, ranges) = s
+                .peer
+                .check(inbound::fields(&m).2, [0; 5], id, id)
+                .map_err(|source| OpenRequestError::Parameters { source })?;
             let mut r = Record::new(m.clone(), true, Generation(s.generation));
             let explicit_largest = r.largest;
             s.inherit(&mut r);
             if let Message::Publish { parameters, .. } = &mut m {
-                r.include_largest(parameters)?;
+                check(&r, parameters)
+                    .map_err(|source| OpenRequestError::StaleLargest { source })?;
             }
-            let mut cmd = Command::new(&m, s.peer_limit)?;
+            let mut cmd = Command::new(&m, s.peer_limit)
+                .map_err(|source| OpenRequestError::Wire { source })?;
             cmd.commit = Commit::Initial;
-            s.generation = s.generation.checked_add(1).ok_or(SessionError::Exhausted)?;
+            s.generation = s
+                .generation
+                .checked_add(1)
+                .ok_or(OpenRequestError::Exhausted {
+                    source: ExhaustedError,
+                })?;
             r.initial = m.clone();
             r.ranges = ranges;
             s.peer.tokens = tokens;
@@ -549,7 +661,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         result
     }
     /// Pull one new inbound request for authorization outside the session.
-    pub async fn accept_request(&self) -> SessionResult<T, Z, Request<T, C, Z>> {
+    pub async fn accept_request(&self) -> Result<Request<T, C, Z>, WaitError> {
         let (id, generation, initial, inbox) = self
             .wait_for(Interest::Request, |s| {
                 let id = s.incoming.pop_front()?;

@@ -127,7 +127,10 @@ struct End {
 }
 impl End {
     fn new(io: Io, c: Clock, cfg: Config) -> Self {
-        let (d, h) = Session::new::<RefCellSynchronization, _, _>(io.clone(), c, cfg).unwrap();
+        let StartedSession {
+            driver: d,
+            handle: h,
+        } = Session::new::<RefCellSynchronization, _, _>(io.clone(), c, cfg).unwrap();
         Self {
             io,
             h,
@@ -337,7 +340,7 @@ fn update_credit_notify_and_failure() {
     );
     assert_eq!(
         sub.update(vec![]),
-        Err(SessionError::UpdateLimit { limit: 1 })
+        Err(UpdateError::UpdateLimit { limit: 1 })
     );
     p.pump();
     assert!(matches!(
@@ -352,7 +355,7 @@ fn update_credit_notify_and_failure() {
     ));
     assert_eq!(
         sub.update(vec![]),
-        Err(SessionError::UpdateLimit { limit: 1 })
+        Err(UpdateError::UpdateLimit { limit: 1 })
     );
     tx.accept().unwrap();
     p.pump();
@@ -370,7 +373,9 @@ fn update_credit_notify_and_failure() {
     p.pump();
     assert!(matches!(
         ready(w.object(head(0, 0), Bytes::new())),
-        Err(SessionError::Stream { .. })
+        Err(ObjectWriteError::Write {
+            source: WriteError::Stream { .. }
+        })
     ));
     assert!(matches!(
         ready(sub.next()),
@@ -403,7 +408,12 @@ fn independent_namespace_announcements() {
     let y = ready(p.b.h.accept_request()).unwrap();
     x.accept().unwrap();
     y.accept().unwrap();
-    assert_eq!(x.accept(), Err(SessionError::NoResponseDue));
+    assert_eq!(
+        x.accept(),
+        Err(ResponseError::NoResponseDue {
+            source: NoResponseDueError
+        })
+    );
     p.pump();
     assert_eq!(p.b.h.announcements(&ns), 2);
     c.cancel();
@@ -448,7 +458,9 @@ fn reject_early_and_reclaim() {
     ));
     assert!(matches!(
         ready(writer.object(head(2, 0), Bytes::new())),
-        Err(SessionError::Stream { .. })
+        Err(ObjectWriteError::Write {
+            source: WriteError::Stream { .. }
+        })
     ));
     assert_eq!(p.a.io.outstanding(StreamDirection::Unidirectional), 1);
     let another = ready(p.a.h.publish(track(), vec![], track_props())).unwrap();
@@ -487,7 +499,7 @@ fn invalid_request_consumes_neither_credit_nor_id() {
     bad.name = Bytes::new();
     assert!(matches!(
         ready(p.a.h.publish(bad, vec![], track_props())),
-        Err(SessionError::Wire { .. })
+        Err(OpenRequestError::Wire { .. })
     ));
     assert_eq!(p.a.io.outstanding(StreamDirection::Bidirectional), 0);
     let req = ready(p.a.h.publish(track(), vec![], track_props())).unwrap();
@@ -513,7 +525,7 @@ fn invalid_request_consumes_neither_credit_nor_id() {
             })],
             track_props()
         )),
-        Err(SessionError::StaleLargest { .. })
+        Err(OpenRequestError::StaleLargest { .. })
     ));
     assert_eq!(p.a.io.outstanding(StreamDirection::Bidirectional), before);
     let next = ready(p.a.h.publish(track(), vec![], track_props())).unwrap();

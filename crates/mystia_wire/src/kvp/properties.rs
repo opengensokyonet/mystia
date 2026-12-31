@@ -55,7 +55,9 @@ impl<B: Buf + SplitTo + Clone> PropertyIndex<B> {
         for (i, e) in outer.iter().enumerate() {
             let key = e.key();
             if key < prev {
-                return Err(SequenceError::OutOfOrder.into());
+                return Err(WireError::Sequence {
+                    source: SequenceError::OutOfOrder,
+                });
             }
             prev = key;
             if let KeyValue::Bytes(b) = e

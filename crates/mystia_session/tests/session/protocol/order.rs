@@ -215,7 +215,11 @@ fn negotiated_limits_precede_number_allocation() {
     ] {
         assert!(matches!(
             ready(r.end.h.subscribe(track(), vec![p])),
-            Err(SessionError::TokenLimit { limit: 0 } | SessionError::FilterLimit { limit: 0 })
+            Err(OpenRequestError::Parameters {
+                source: ParameterError::TokenLimit { limit: 0 }
+            } | OpenRequestError::Parameters {
+                source: ParameterError::FilterLimit { limit: 0 }
+            })
         ))
     }
     assert_eq!(r.end.io.outstanding(StreamDirection::Bidirectional), 0);
@@ -230,11 +234,15 @@ fn token_alias_cross_stream_use_needs_registration_response() {
     let a = ready(r.end.h.subscribe(track(), vec![reg.clone()])).unwrap();
     assert!(matches!(
         ready(r.end.h.subscribe(track(), vec![reg])),
-        Err(SessionError::DuplicateAlias { alias: 7 })
+        Err(OpenRequestError::Parameters {
+            source: ParameterError::DuplicateAlias { alias: 7 }
+        })
     ));
     assert!(matches!(
         ready(r.end.h.subscribe(track(), vec![reference.clone()])),
-        Err(SessionError::UnknownAlias { alias: 7 })
+        Err(OpenRequestError::Parameters {
+            source: ParameterError::UnknownAlias { alias: 7 }
+        })
     ));
     r.end.pump();
     let mut s = ready(r.peer.accept_bidirectional()).unwrap();
@@ -352,7 +360,12 @@ fn priority_disagreement_is_scoped_to_publisher_and_track() {
     let mut a = ready(r.end.h.accept_subgroup()).unwrap();
     let mut b = ready(r.end.h.accept_subgroup()).unwrap();
     assert!(ready(a.next()).unwrap().is_some());
-    assert!(matches!(ready(b.next()), Err(SessionError::MalformedTrack)));
+    assert!(matches!(
+        ready(b.next()),
+        Err(ObjectHeadError::Track {
+            source: TrackError::MalformedTrack
+        })
+    ));
     r.end.pump();
     assert_eq!(
         ready(req.next()),
@@ -469,7 +482,7 @@ fn explicit_publish_largest_survives_retirement_and_updates_live_publishers() {
         r.end.pump();
         assert_eq!(ready(offer.next()), Ok(None));
         assert!(
-            matches!(ready(r.end.h.publish(track(),vec![P::LargestObject(Location{group:40,object:4})],track_props())),Err(SessionError::StaleLargest{minimum}) if minimum==at)
+            matches!(ready(r.end.h.publish(track(),vec![P::LargestObject(Location{group:40,object:4})],track_props())),Err(OpenRequestError::StaleLargest{source:StaleLargestError{minimum}}) if minimum==at)
         );
         let mut request = subscribe(0);
         if let M::Subscribe { parameters, .. } = &mut request {
@@ -480,7 +493,9 @@ fn explicit_publish_largest_survives_retirement_and_updates_live_publishers() {
         tx.accept().unwrap();
         assert_eq!(
             ready(tx.send_datagram(packet(tx.alias().unwrap().get()))),
-            Err(SessionError::OutsideRange)
+            Err(DatagramError::OutsideRange {
+                source: OutsideRangeError
+            })
         );
         tx.publish_done(PublishDoneCode::TRACK_ENDED).unwrap();
         r.end.pump();
@@ -505,23 +520,20 @@ fn finish_classifies_application_and_transport_stops() {
         reader.inject_stop(code).unwrap();
         let err = w.finish().unwrap_err();
         match code {
-            mem::PeerCode::Application(n) => assert_eq!(
-                err,
-                SessionError::Stream {
-                    code: StreamCode(n)
-                }
+            mem::PeerCode::Application(n) => assert!(
+                matches!(err,WriteError::PeerStop{code:StreamCode(observed),source} if observed==n && matches!(source.as_ref(),TransportError::Write(mem::MemoryError::Stopped{code:signal}) if *signal==code))
             ),
             mem::PeerCode::Transport(n) => {
-                let SessionError::TransportStop {
+                let WriteError::TransportStop {
                     code: observed,
-                    failure,
+                    source: failure,
                 } = err
                 else {
                     panic!("lost transport stop")
                 };
                 assert_eq!(observed, n);
                 assert!(
-                    matches!(r.end.h.take_failure(&failure),Some(TransportError::Stop{code:reported,source:mem::MemoryError::Stopped{code:signal}}) if reported==n && signal==code)
+                    matches!(failure.as_ref(),TransportError::Stop{code:reported,source:mem::MemoryError::Stopped{code:signal}} if *reported==n && *signal==code)
                 );
             }
         }
@@ -564,7 +576,9 @@ fn stale_publish_after_pending_open_explicitly_terminates_both_halves() {
         if fail_reset {
             r.end.io.fail_next_reset();
         }
-        assert!(matches!(ready(opening),Err(SessionError::StaleLargest{minimum}) if minimum==at));
+        assert!(
+            matches!(ready(opening),Err(OpenRequestError::StaleLargest{source:StaleLargestError{minimum}}) if minimum==at)
+        );
         let mut orphan = ready(r.peer.accept_bidirectional()).unwrap();
         assert_eq!(
             ready(orphan.send.stopped()),
@@ -655,7 +669,9 @@ fn history_replacement_rechecks_reentrant_track_activation() {
     let reopened = REOPENED.with(|slot| slot.take().unwrap());
     assert_eq!(
         ready(reopened.send_datagram(packet(reopened.alias().unwrap().get()))),
-        Err(SessionError::MalformedTrack)
+        Err(DatagramError::Track {
+            source: TrackError::MalformedTrack
+        })
     );
     assert_eq!(r.end.h.end(), None);
 }
@@ -692,7 +708,9 @@ fn empty_filters_require_negotiation_in_every_scope() {
         for p in [empty.clone(), nested.clone()] {
             assert!(matches!(
                 ready(r.end.h.subscribe(track(), vec![p])),
-                Err(SessionError::FilterLimit { limit: 0 })
+                Err(OpenRequestError::Parameters {
+                    source: ParameterError::FilterLimit { limit: 0 }
+                })
             ));
         }
         assert_eq!(r.end.io.outstanding(StreamDirection::Bidirectional), 0);
@@ -700,7 +718,9 @@ fn empty_filters_require_negotiation_in_every_scope() {
         for p in [empty, nested] {
             assert_eq!(
                 sub.update(vec![p]),
-                Err(SessionError::FilterLimit { limit: 0 })
+                Err(UpdateError::Parameters {
+                    source: ParameterError::FilterLimit { limit: 0 }
+                })
             );
         }
         assert_eq!(sub.update(vec![]), Ok(RequestId::from(3)));
@@ -718,7 +738,9 @@ fn negotiated_clear_releases_range_budget() {
     let other = P::SubgroupFilter(b(&[0, 1, 2]));
     assert_eq!(
         sub.update(vec![other.clone()]),
-        Err(SessionError::FilterLimit { limit: 1 })
+        Err(UpdateError::Parameters {
+            source: ParameterError::FilterLimit { limit: 1 }
+        })
     );
     assert_eq!(
         sub.update(vec![P::ObjectIdFilter(Bytes::new())]),

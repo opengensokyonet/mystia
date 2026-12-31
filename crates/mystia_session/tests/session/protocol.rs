@@ -216,7 +216,9 @@ fn update_fill_terminates_in_order() {
     ));
     assert!(matches!(
         ready(w.object(head(1, 0), Bytes::new())),
-        Err(SessionError::Stream { .. })
+        Err(ObjectWriteError::Write {
+            source: WriteError::Stream { .. }
+        })
     ));
 }
 #[test]
@@ -414,8 +416,12 @@ fn idle_stop_revokes_writer_without_a_second_write() {
     ));
     assert!(matches!(
         ready(w.object(head(0, 0), Bytes::new())),
-        Err(SessionError::Stream {
-            code: StreamCode::EXPIRED_AUTH_TOKEN
+        Err(ObjectWriteError::Write {
+            source: WriteError::Stream {
+                source: StreamError {
+                    code: StreamCode::EXPIRED_AUTH_TOKEN
+                }
+            }
         })
     ))
 }
@@ -499,7 +505,9 @@ fn malformed_track_is_local_but_half_payload_fin_is_fatal() {
         if malformed {
             assert!(matches!(
                 ready(reader.next()),
-                Err(SessionError::MalformedTrack)
+                Err(ObjectHeadError::Wire {
+                    source: mystia_wire::WireError::Property { .. }
+                })
             ));
             r.end.pump();
             assert_eq!(r.end.h.end(), None);
@@ -508,8 +516,10 @@ fn malformed_track_is_local_but_half_payload_fin_is_fatal() {
             let object = ready(reader.next()).unwrap().unwrap();
             assert_eq!(
                 ready(object.collect(2)),
-                Err(SessionError::Protocol {
-                    source: ProtocolError::TruncatedObject
+                Err(CollectError::Read {
+                    source: ReadError::Protocol {
+                        source: ProtocolError::TruncatedObject
+                    }
                 })
             );
             r.end.pump();
@@ -670,7 +680,7 @@ fn local_and_remote_setup_use_distinct_error_domains() {
             }
         ),
         Err(StartError::Setup {
-            source: SessionError::LocalSetup {
+            source: ConfigError::LocalSetup {
                 source: SetupError::MalformedPath
             }
         })
@@ -683,7 +693,7 @@ fn local_and_remote_setup_use_distinct_error_domains() {
     assert_eq!(r.end.h.end(), Some(SessionCode::MALFORMED_PATH));
     assert_eq!(
         ready(r.end.h.peer_setup()),
-        Err(SessionError::Protocol {
+        Err(WaitError::Protocol {
             source: ProtocolError::Setup {
                 source: SetupError::MalformedPath
             }
@@ -721,14 +731,18 @@ fn same_close_code_preserves_each_wire_cause_and_parameter_id() {
         );
         assert_eq!(
             err,
-            SessionError::Protocol {
-                source: ProtocolError::Wire { source: expected }
+            WaitError::Protocol {
+                source: ProtocolError::Wire {
+                    source: expected.clone()
+                }
             }
         );
         assert_eq!(h.end(), Some(SessionCode::INVALID_PARAMETER));
         assert_eq!(
             ready(h.close(SessionCode::NO_ERROR, Bytes::new())),
-            Err(err)
+            Err(CloseError::Protocol {
+                source: ProtocolError::Wire { source: expected }
+            })
         );
         assert!(
             matches!(ready(r.peer.ended()), mystia_transport::SessionEnd::Peer {
@@ -736,4 +750,35 @@ fn same_close_code_preserves_each_wire_cause_and_parameter_id() {
         } if code == SessionCode::INVALID_PARAMETER.0)
         );
     }
+}
+
+#[test]
+fn local_setup_token_retains_the_wire_diagnostic() {
+    use mystia_wire::WireError;
+    use std::error::Error;
+    let pair = mem::pair::<RefCellSynchronization>(Default::default());
+    let options = vec![KeyValue::bytes(3.try_into().unwrap(), b(&[2])).unwrap()];
+    let Err(StartError::Setup {
+        source: ConfigError::LocalSetup { source },
+    }) = Session::new::<RefCellSynchronization, _, _>(
+        pair.first,
+        Clock::default(),
+        Config {
+            options,
+            ..Default::default()
+        },
+    )
+    else {
+        panic!("missing local SETUP diagnostic")
+    };
+    assert_eq!(
+        source.source().unwrap().downcast_ref::<WireError>(),
+        Some(&WireError::MalformedAuthToken)
+    );
+    assert_eq!(
+        source,
+        SetupError::Token {
+            source: WireError::MalformedAuthToken
+        }
+    );
 }

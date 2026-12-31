@@ -31,14 +31,20 @@ fn prior_gaps_cannot_exceed_the_current_id() {
         let d = datagram(0, 0, vec![integer(key, 1)]);
         assert_eq!(
             ready(tx.send_datagram(d.clone())),
-            Err(SessionError::MalformedTrack)
+            Err(DatagramError::Track {
+                source: TrackError::MalformedTrack
+            })
         );
         let mut writer = open(&tx);
         let mut invalid = head(0, 0);
         invalid.properties = props(Scope::Object, vec![integer(key, u64::MAX)]);
         assert_eq!(
             ready(writer.object(invalid, Bytes::new())),
-            Err(SessionError::MalformedTrack)
+            Err(ObjectWriteError::Write {
+                source: WriteError::Track {
+                    source: TrackError::MalformedTrack
+                }
+            })
         );
         // The rejected head must not commit an ID or a gap.
         ready(writer.object(head(0, 0), Bytes::new())).unwrap();
@@ -67,7 +73,9 @@ fn gap_conflicts_are_symmetric_and_group_values_must_agree() {
             commit(&mut p, &tx, first.clone());
             assert_eq!(
                 ready(tx.send_datagram(second.clone())),
-                Err(SessionError::MalformedTrack)
+                Err(DatagramError::Track {
+                    source: TrackError::MalformedTrack
+                })
             );
             inject_packet(&p.b.io, second.encode().unwrap().into());
             p.pump();
@@ -94,7 +102,9 @@ fn gaps_respect_boundaries_and_survive_repeated_objects() {
     }
     assert_eq!(
         ready(tx.send_datagram(datagram(10, 8, vec![]))),
-        Err(SessionError::MalformedTrack)
+        Err(DatagramError::Track {
+            source: TrackError::MalformedTrack
+        })
     );
 }
 
@@ -117,14 +127,20 @@ fn subgroup_and_datagram_share_gap_history() {
             assert_eq!(ready(reader.next()).unwrap().unwrap().head.object_id, 4);
             assert_eq!(
                 ready(tx.send_datagram(packet.clone())),
-                Err(SessionError::MalformedTrack)
+                Err(DatagramError::Track {
+                    source: TrackError::MalformedTrack
+                })
             );
             inject_packet(&p.b.io, packet.encode().unwrap().into());
         } else {
             commit(&mut p, &tx, packet);
             assert_eq!(
                 ready(writer.object(first.clone(), Bytes::new())),
-                Err(SessionError::MalformedTrack)
+                Err(ObjectWriteError::Write {
+                    source: WriteError::Track {
+                        source: TrackError::MalformedTrack
+                    }
+                })
             );
             let mut raw = ready(p.b.io.open_unidirectional()).unwrap();
             let h = SubgroupHeader {
@@ -139,12 +155,18 @@ fn subgroup_and_datagram_share_gap_history() {
             let mut malformed = ready(p.a.h.accept_subgroup()).unwrap();
             assert_eq!(
                 ready(malformed.next()).err(),
-                Some(SessionError::MalformedTrack)
+                Some(ObjectHeadError::Track {
+                    source: TrackError::MalformedTrack
+                })
             );
             assert_eq!(
                 ready(reader.next()).err(),
-                Some(SessionError::Stream {
-                    code: StreamCode::MALFORMED_TRACK
+                Some(ObjectHeadError::Read {
+                    source: ReadError::Stream {
+                        source: StreamError {
+                            code: StreamCode::MALFORMED_TRACK
+                        }
+                    }
                 })
             );
         }
@@ -170,11 +192,15 @@ fn group_gap_survives_object_history_eviction() {
     }
     assert_eq!(
         ready(tx.send_datagram(datagram(9, 0, vec![]))),
-        Err(SessionError::MalformedTrack)
+        Err(DatagramError::Track {
+            source: TrackError::MalformedTrack
+        })
     );
     assert_eq!(
         ready(tx.send_datagram(datagram(10, 3, vec![integer(0x3c, 1)]))),
-        Err(SessionError::MalformedTrack)
+        Err(DatagramError::Track {
+            source: TrackError::MalformedTrack
+        })
     );
 }
 
@@ -199,7 +225,9 @@ fn prior_gaps_cannot_cover_announced_largest() {
         let claim = datagram(10, 10, vec![integer(key, 2)]);
         assert_eq!(
             ready(tx.send_datagram(claim.clone())),
-            Err(SessionError::MalformedTrack)
+            Err(DatagramError::Track {
+                source: TrackError::MalformedTrack
+            })
         );
         inject_packet(&p.b.io, claim.encode().unwrap().into());
         p.pump();

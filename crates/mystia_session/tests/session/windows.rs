@@ -165,8 +165,10 @@ fn object_timer_covers_paused_application_and_blocked_payload() {
     assert_eq!(wake.0.load(Ordering::SeqCst), 1);
     assert_eq!(
         ready(f),
-        Err(SessionError::Stream {
-            code: StreamCode::DELIVERY_TIMEOUT
+        Err(WriteError::Stream {
+            source: StreamError {
+                code: StreamCode::DELIVERY_TIMEOUT
+            }
         })
     );
     let mut other = open(&tx);
@@ -174,8 +176,12 @@ fn object_timer_covers_paused_application_and_blocked_payload() {
     p.clock.advance(11);
     assert_eq!(
         ready(f),
-        Err(SessionError::Stream {
-            code: StreamCode::DELIVERY_TIMEOUT
+        Err(ObjectWriteError::Write {
+            source: WriteError::Stream {
+                source: StreamError {
+                    code: StreamCode::DELIVERY_TIMEOUT
+                }
+            }
         })
     );
 }
@@ -226,14 +232,18 @@ fn finish_waits_for_ack_and_uses_first_override_only() {
         }
         p.clock.advance(7);
         p.pump();
-        let expected = if acknowledged {
-            Ok(Some(b(b"x")))
+        let received = ready(obj.read_chunk(NonZeroUsize::MIN));
+        if acknowledged {
+            assert_eq!(received, Ok(Some(b(b"x"))));
         } else {
-            Err(SessionError::Stream {
-                code: StreamCode::DELIVERY_TIMEOUT,
-            })
-        };
-        assert_eq!(ready(obj.read_chunk(NonZeroUsize::MIN)), expected);
+            assert!(matches!(
+                received,
+                Err(ReadError::PeerReset {
+                    code: StreamCode::DELIVERY_TIMEOUT,
+                    ..
+                })
+            ));
+        }
     }
 }
 #[test]
@@ -249,8 +259,10 @@ fn datagrams_expire_at_smaller_timeout() {
     p.pump();
     assert_eq!(
         ready(f),
-        Err(SessionError::Stream {
-            code: StreamCode::DELIVERY_TIMEOUT
+        Err(DatagramError::Stream {
+            source: StreamError {
+                code: StreamCode::DELIVERY_TIMEOUT
+            }
         })
     );
     assert!(once(p.a.h.receive_datagram()).is_pending())
@@ -293,7 +305,7 @@ fn reentrant_wake_and_retired_waiter_drop() {
     let _req = ready(p.b.h.subscribe(track(), vec![])).unwrap();
     p.pump();
     assert_eq!(woken.0.load(Ordering::SeqCst), 1);
-    ready(f).unwrap();
+    drop(ready(f).unwrap());
     drop(w);
     REENTER.with(|h| h.replace(None));
 }
@@ -321,7 +333,9 @@ fn waiting_open_is_revoked_even_without_stream_credit() {
     assert_eq!(wake.0.load(Ordering::SeqCst), 1);
     assert!(matches!(
         ready(waiting),
-        Err(SessionError::PublicationEnded)
+        Err(OpenSubgroupError::PublicationEnded {
+            source: PublicationEndedError
+        })
     ))
 }
 #[test]
@@ -344,14 +358,21 @@ fn priority_eviction_and_clean_close() {
     p.pump();
     assert_eq!(
         ready(lower.object(head(1, 0), Bytes::new())),
-        Err(SessionError::Stream {
-            code: StreamCode::EXCESSIVE_LOAD
+        Err(ObjectWriteError::Write {
+            source: WriteError::Stream {
+                source: StreamError {
+                    code: StreamCode::EXCESSIVE_LOAD
+                }
+            }
         })
     );
     assert!(matches!(
         ready(reader.next()),
-        Err(SessionError::Stream {
-            code: StreamCode::EXCESSIVE_LOAD
+        Err(ObjectHeadError::Read {
+            source: ReadError::PeerReset {
+                code: StreamCode::EXCESSIVE_LOAD,
+                ..
+            }
         })
     ));
     let a = p.b.h.clone();
@@ -361,8 +382,12 @@ fn priority_eviction_and_clean_close() {
     ready(close).unwrap();
     assert_eq!(
         ready(upper.object(head(1, 0), Bytes::new())),
-        Err(SessionError::Stream {
-            code: StreamCode::SESSION_CLOSED
+        Err(ObjectWriteError::Write {
+            source: WriteError::Stream {
+                source: StreamError {
+                    code: StreamCode::SESSION_CLOSED
+                }
+            }
         })
     );
     assert!(p.b.done && p.a.done)
@@ -399,12 +424,17 @@ fn codec_chunk_source_and_done_preserve_ack_timer() {
     ));
     p.clock.advance(16);
     p.pump();
-    assert_eq!(
+    assert!(matches!(
         ready(object.read_chunk(NonZeroUsize::MAX)),
-        Err(SessionError::Stream {
-            code: StreamCode::DELIVERY_TIMEOUT
+        Err(ReadError::PeerReset {
+            code: StreamCode::DELIVERY_TIMEOUT,
+            ..
+        } | ReadError::Stream {
+            source: StreamError {
+                code: StreamCode::DELIVERY_TIMEOUT
+            }
         })
-    )
+    ))
 }
 
 #[test]
@@ -425,7 +455,7 @@ fn cancelled_wait_hands_off_one_stream_and_releases_its_waker() {
     assert_eq!(two.0.load(Ordering::SeqCst), 0);
     drop(f);
     assert_eq!(two.0.load(Ordering::SeqCst), 1);
-    ready(g).unwrap();
+    drop(ready(g).unwrap());
     let mut x = Box::pin(h.accept_subgroup());
     let mut y = Box::pin(h.accept_subgroup());
     let before = Arc::strong_count(&one);
@@ -434,6 +464,9 @@ fn cancelled_wait_hands_off_one_stream_and_releases_its_waker() {
     }
     assert_eq!(Arc::strong_count(&one), before + 2);
     drop(x);
+    // The second consumer was notified to take over the empty queue.
+    assert_eq!(Arc::strong_count(&one), before);
+    assert!(y.as_mut().poll(&mut Context::from_waker(&w1)).is_pending());
     assert_eq!(Arc::strong_count(&one), before + 1);
     drop(y);
     assert_eq!(Arc::strong_count(&one), before)
@@ -459,8 +492,10 @@ fn reentrant_revocation_while_payload_is_pending() {
     assert_eq!(signal.0.load(Ordering::SeqCst), 1);
     assert_eq!(
         ready(f),
-        Err(SessionError::Stream {
-            code: StreamCode::CANCELLED
+        Err(WriteError::Stream {
+            source: StreamError {
+                code: StreamCode::CANCELLED
+            }
         })
     );
     drop(probe);
@@ -587,7 +622,14 @@ fn shutdown_during_receive_prevents_queued_datagram_submission() {
     );
     p.b.pump();
     assert_eq!(h.end(), Some(SessionCode::NO_ERROR));
-    assert_eq!(ready(f), Err(SessionError::Closed));
+    assert_eq!(
+        ready(f),
+        Err(DatagramError::Admission {
+            source: AdmissionError::Closed {
+                source: ClosedError
+            }
+        })
+    );
 }
 
 #[test]
@@ -620,12 +662,17 @@ fn continuation_inherits_both_first_object_timeouts() {
             vec![integer(2, override_ms), integer(6, override_ms)],
         );
         let send = resumed.object(next, b(b"yz"));
-        let timeout = SessionError::Stream {
+        let timeout = StreamError {
             code: StreamCode::DELIVERY_TIMEOUT,
         };
         if object_expires {
             p.clock.advance(6);
-            assert_eq!(ready(send), Err(timeout));
+            assert_eq!(
+                ready(send),
+                Err(ObjectWriteError::Write {
+                    source: WriteError::Stream { source: timeout }
+                })
+            );
         } else {
             p.clock.advance(3);
             ready(send).unwrap();
@@ -641,7 +688,17 @@ fn continuation_inherits_both_first_object_timeouts() {
             );
             p.clock.advance(8);
             p.pump();
-            assert_eq!(ready(object.read_chunk(NonZeroUsize::MIN)), Err(timeout));
+            assert!(matches!(
+                ready(object.read_chunk(NonZeroUsize::MIN)),
+                Err(ReadError::PeerReset {
+                    code: StreamCode::DELIVERY_TIMEOUT,
+                    ..
+                } | ReadError::Stream {
+                    source: StreamError {
+                        code: StreamCode::DELIVERY_TIMEOUT
+                    }
+                })
+            ));
         }
     }
 }
@@ -663,7 +720,9 @@ fn subgroup_property_limit_precedes_head_commit() {
         let expected = if limit == 1 {
             assert_eq!(
                 ready(w.begin(first)).err(),
-                Some(SessionError::PropertyLimit { limit })
+                Some(ObjectWriteError::PropertyLimit {
+                    source: PropertyLimitError { limit }
+                })
             );
             head(0, 1)
         } else {
@@ -742,12 +801,17 @@ fn first_object_timeouts_fall_back_to_each_subscription() {
                 h.first_object = replay;
                 let mut writer = ready(two.open_subgroup(h)).unwrap();
                 let send = writer.object(if replay { first } else { head(3, 1) }, b(b"x"));
-                let timeout = SessionError::Stream {
+                let timeout = StreamError {
                     code: StreamCode::DELIVERY_TIMEOUT,
                 };
                 p.clock.advance(5);
                 if disabled == 6 && current == 2 {
-                    assert_eq!(ready(send), Err(timeout));
+                    assert_eq!(
+                        ready(send),
+                        Err(ObjectWriteError::Write {
+                            source: WriteError::Stream { source: timeout }
+                        })
+                    );
                     continue;
                 }
                 ready(send).unwrap();
@@ -760,7 +824,17 @@ fn first_object_timeouts_fall_back_to_each_subscription() {
                 p.pump();
                 let chunk = ready(object.read_chunk(NonZeroUsize::MIN));
                 if disabled == 2 && current == 2 {
-                    assert_eq!(chunk, Err(timeout));
+                    assert!(matches!(
+                        chunk,
+                        Err(ReadError::PeerReset {
+                            code: StreamCode::DELIVERY_TIMEOUT,
+                            ..
+                        } | ReadError::Stream {
+                            source: StreamError {
+                                code: StreamCode::DELIVERY_TIMEOUT
+                            }
+                        })
+                    ));
                 } else {
                     assert_eq!(chunk, Ok(Some(b(b"x"))));
                 }

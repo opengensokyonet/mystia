@@ -217,8 +217,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             error = Some(RequestCode::DOES_NOT_EXIST)
         }
         if let Some(code) = error {
-            r.reject::<!>(code, self.peer_limit)
-                .map_err(|_| Code::INTERNAL_ERROR)?;
+            r.reject(code, self.peer_limit)
+                .map_err(|source| ProtocolError::ControlEncoding { source })?;
         }
         self.records.insert(id, r);
         if error.is_some() {
@@ -397,8 +397,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                     .into());
                 }
                 for p in parameters {
-                    r.check_update_parameter::<!>(p, !r.publisher && r.track.is_some())
-                        .map_err(|_| WireError::InvalidParameter { id: p.id() })?;
+                    r.check_update_parameter(p, !r.publisher && r.track.is_some())
+                        .map_err(|source| ProtocolError::UpdateParameter { id: p.id(), source })?;
                 }
                 let reject =
                     validate(parameters)?.or(d.request_error.map(|_| RequestCode::INVALID_FILTER));

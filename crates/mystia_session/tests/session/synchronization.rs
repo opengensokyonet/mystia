@@ -9,6 +9,7 @@ use std::{
 };
 
 #[derive(Debug, snafu::Snafu)]
+#[snafu(display("local transport failed"))]
 struct LocalError {
     original: Rc<mem::MemoryError>,
 }
@@ -69,15 +70,17 @@ impl Transport for LocalTransport {
 }
 
 #[test]
-fn local_session_recovers_non_send_transport_error_once() {
+fn local_session_retains_non_send_transport_error() {
     let failure = Rc::new(mem::MemoryError::Exhausted);
     let io = LocalTransport {
         io: mem::pair::<RefCellSynchronization>(Default::default()).first,
         failure: failure.clone(),
     };
-    let (mut driver, h) =
-        Session::new::<RefCellSynchronization, _, _>(io, Clock::default(), Config::default())
-            .unwrap();
+    let StartedSession {
+        mut driver,
+        handle: h,
+    } = Session::new::<RefCellSynchronization, _, _>(io, Clock::default(), Config::default())
+        .unwrap();
     assert!(once(&mut driver).is_pending());
     let mut close = pin!(h.close(SessionCode::NO_ERROR, Bytes::new()));
     assert!(once(&mut close).is_pending());
@@ -85,14 +88,14 @@ fn local_session_recovers_non_send_transport_error_once() {
         panic!("missing driver failure");
     };
     assert!(Rc::ptr_eq(&source.original, &failure));
-    let Err(SessionError::CloseFailed { failure: id }) = ready(close) else {
+    let Err(CloseError::CloseFailed { source: id }) = ready(close) else {
         panic!("missing close diagnostic");
     };
-    let Some(TransportError::Close(source)) = h.take_failure(&id) else {
+    let TransportError::Close(source) = id.as_ref() else {
         panic!("missing original error");
     };
     assert!(Rc::ptr_eq(&source.original, &failure));
-    assert!(h.take_failure(&id).is_none());
+    assert!(core::error::Error::source(&id).unwrap().is::<LocalError>());
 }
 
 #[cfg(feature = "std")]
@@ -104,9 +107,11 @@ fn mutex_session_and_diagnostics_can_cross_threads() {
         manual_close: true,
         ..Default::default()
     });
-    let (mut driver, h) =
-        Session::new::<MutexSynchronization, _, _>(io.first, Clock::default(), Config::default())
-            .unwrap();
+    let StartedSession {
+        mut driver,
+        handle: h,
+    } = Session::new::<MutexSynchronization, _, _>(io.first, Clock::default(), Config::default())
+        .unwrap();
     assert_send(&driver);
     assert_send_sync(&h);
     assert_send_sync(&h.take_delivery());
@@ -118,14 +123,33 @@ fn mutex_session_and_diagnostics_can_cross_threads() {
     let SessionEnd::Failed(source) = ready(&mut driver) else {
         panic!("expected interrupted close");
     };
-    let Err(SessionError::CloseFailed { failure }) = ready(close) else {
+    let Err(CloseError::CloseFailed { source: failure }) = ready(close) else {
         panic!("missing close diagnostic");
     };
-    let other = h.clone();
     let token = failure.clone();
-    let taken = std::thread::spawn(move || other.take_failure(&token))
-        .join()
-        .unwrap();
-    assert!(matches!(taken, Some(TransportError::Close(err)) if Arc::ptr_eq(&source, &err)));
-    assert!(h.take_failure(&failure).is_none());
+    let taken = std::thread::spawn(move || token).join().unwrap();
+    assert!(matches!(taken.as_ref(), TransportError::Close(err) if Arc::ptr_eq(&source, err)));
+    assert_eq!(failure, taken);
+}
+
+#[test]
+fn invalid_configuration_keeps_both_budget_measurements() {
+    let io = mem::pair::<RefCellSynchronization>(Default::default());
+    let config = Config {
+        updates: 5,
+        events: 2,
+        ..Default::default()
+    };
+    let Err(StartError::Setup {
+        source: ConfigError::UpdateBudget { source },
+    }) = Session::new::<RefCellSynchronization, _, _>(io.first, Clock::default(), config)
+    else {
+        panic!("expected invalid update budget")
+    };
+    assert_eq!(source.updates(), 5);
+    assert_eq!(source.events(), 2);
+    assert_eq!(
+        source.to_string(),
+        "5 updates exceed the queue capacity of 2 events"
+    );
 }

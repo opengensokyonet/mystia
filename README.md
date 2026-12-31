@@ -36,7 +36,7 @@ With `std` and the in-memory transport for local testing:
 
 ```toml
 [dependencies]
-mystia = { version = "0.1.0-alpha.1", features = ["std", "transport-memory"] }
+mystia = { version = "0.1.0-alpha.1", features = ["transport-memory"] }
 ```
 
 Or depend on an individual crate directly:
@@ -52,21 +52,21 @@ Choose synchronization separately for the transport and session. The example use
 
 ### End-to-end MOQT `draft-23` session over `mystia::transport_memory`
 
-**Runnable example** — `Session::new` returns a `(SessionDriver, SessionHandle)` pair and requires a `MonotonicClock + 'static` (here `TokioClock`). Both `client_driver` and `server_driver` must be polled concurrently with application operations until the session closes.
+**Runnable example** — `Session::new` returns `StartedSession` and requires a `MonotonicClock + 'static` (here `TokioClock`). Both `client_driver` and `server_driver` must be polled concurrently with application operations until the session closes.
 
 Direct Cargo dependencies:
 
 ```toml
 [dependencies]
 bytes = "1"
-mystia = { version = "0.1.0-alpha.1", features = ["std", "transport-memory"] }
+mystia = { version = "0.1.0-alpha.1", features = ["transport-memory"] }
 nitori_clock_tokio = "0.1.0-alpha.2"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 ```
 
 ```rust
 use bytes::Bytes;
-use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, Track};
+use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, StartedSession, Track};
 use mystia::transport::SessionEnd;
 use mystia::transport_memory::{Config as MemoryConfig, Pair, pair};
 use mystia::wire::{
@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
     let clock = TokioClock;
 
-    let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
+    let StartedSession { driver: client_driver, handle: client } = Session::new::<RefCellSynchronization, _, _>(
         first,
         clock,
         Config {
@@ -91,7 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     )?;
-    let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
+    let StartedSession { driver: server_driver, handle: server } = Session::new::<RefCellSynchronization, _, _>(
         second,
         clock,
         Config {
@@ -247,7 +247,7 @@ For full runnable bidirectional session tests covering `PUBLISH`, `SUBSCRIBE`, `
 
 ## Development
 
-Install [rustup](https://rustup.rs/) and Python 3. `rust-toolchain.toml` pins `nightly-2026-12-22` with `rustfmt`, `clippy`, and the `x86_64-unknown-none` target. Run commands from the repository root so `rustup` selects the pinned toolchain. Nightly language features are required by `mystia_wire` (`impl_trait_in_assoc_type`, `const_trait_impl`), `mystia_transport_memory` (`impl_trait_in_assoc_type`), `mystia_session` (`impl_trait_in_assoc_type`, `type_alias_impl_trait`), and transitively by `mystia_transport` via `nitori_call` and `nitori_io`.
+Install [rustup](https://rustup.rs/) and Python 3. `rust-toolchain.toml` pins `nightly-2026-12-22` with `rustfmt`, `clippy`, and the `x86_64-unknown-none` target. Run commands from the repository root so `rustup` selects the pinned toolchain. Nightly language features are required by `mystia_wire` (`impl_trait_in_assoc_type`, `const_trait_impl`), `mystia_transport_memory` (`impl_trait_in_assoc_type`), `mystia_session` (`impl_trait_in_assoc_type`), and transitively by `mystia_transport` via `nitori_call` and `nitori_io`.
 
 Build local API documentation:
 

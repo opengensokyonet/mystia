@@ -12,13 +12,154 @@ use nitori_codec::{
 use nitori_io::{Write, WriteSegment};
 use payload::Host;
 
+type HeadResult<T, V> = Result<V, ObjectHeadError<SharedTransportError<T>>>;
+type PayloadResult<T, V> = Result<V, ReadError<SharedTransportError<T>>>;
+
 /// Persistent per-stream framing state, lent only for a single poll.
 #[derive(Default)]
 struct Cursor {
     previous: Option<u64>,
     remaining: u64,
     input: Input,
+    boundary: HeadBoundary,
 }
+// Locate the last header byte without decoding or allocating a property
+// index on partial input. Only the wire decoder commits semantic fields.
+#[derive(Default)]
+struct HeadBoundary {
+    offset: usize,
+    field: HeadField,
+}
+#[derive(Default)]
+enum HeadField {
+    #[default]
+    Delta,
+    PropertySize,
+    Properties(usize),
+    Length,
+    Status,
+}
+impl HeadBoundary {
+    fn decode(
+        &mut self,
+        buf: &mut Vec<u8>,
+        properties: bool,
+        mut previous: Option<u64>,
+        limit: u64,
+    ) -> Result<ObjectHead, WireError> {
+        use HeadField::*;
+        loop {
+            if let Properties(size) = self.field {
+                let available = buf.len() - self.offset;
+                if available < size {
+                    return Err(WireError::NeedMore {
+                        missing: (size - available) as u64,
+                    });
+                }
+                self.offset += size;
+                self.field = Length;
+            }
+            let mut tail = &buf[self.offset..];
+            let value = mystia_wire::vi64::decode_prefix(&mut tail)?;
+            self.field = match self.field {
+                Delta => {
+                    if previous.is_some_and(|id| value >= u64::MAX - id) {
+                        return Err(WireError::DeltaEncodingOverflow);
+                    }
+                    if properties { PropertySize } else { Length }
+                }
+                PropertySize => {
+                    if value > limit {
+                        return Err(WireError::FieldLengthExceeded);
+                    }
+                    let Ok(n) = usize::try_from(value) else {
+                        return Err(WireError::FieldLengthExceeded);
+                    };
+                    Properties(n)
+                }
+                Properties(_) => unreachable!("property bytes consumed before integer"),
+                Length if value == 0 => Status,
+                Length | Status => break,
+            };
+            self.offset = buf.len() - tail.len();
+        }
+        *self = Self::default();
+        ObjectHead::decode(
+            &mut Bytes::from(core::mem::take(buf)),
+            properties,
+            &mut previous,
+            limit,
+        )
+    }
+}
+#[test]
+fn fragmented_head_keeps_field_progress() {
+    let mut boundary = HeadBoundary::default();
+    let mut buf = Vec::new();
+    // Non-minimal vi64 widths are valid. Empty properties, zero length,
+    // normal status. No prefix may consume the backing allocation.
+    for (i, byte) in [0x80, 7, 0x80, 0, 0x80, 0, 0x80, 0].into_iter().enumerate() {
+        buf.push(byte);
+        let result = boundary.decode(&mut buf, true, None, 64);
+        if i < 7 {
+            assert!(matches!(result, Err(WireError::NeedMore { .. })));
+            assert_eq!(boundary.offset, i.div_ceil(2) * 2);
+            assert_eq!(buf.len(), i + 1);
+        } else {
+            assert_eq!(result.unwrap().object_id, 7);
+            assert!(buf.is_empty());
+        }
+    }
+}
+#[test]
+fn fragmented_property_body_is_skipped_as_one_field() {
+    let mut boundary = HeadBoundary::default();
+    // One odd key and a byte string, followed by a one-byte payload length.
+    // Leave the bytes in the same allocation across all partial polls.
+    let mut buf = Vec::with_capacity(70);
+    let base = buf.as_ptr();
+    for byte in [1, 66, 1, 64]
+        .into_iter()
+        .chain(core::iter::repeat_n(42, 64))
+    {
+        buf.push(byte);
+        assert!(matches!(
+            boundary.decode(&mut buf, true, None, 66),
+            Err(WireError::NeedMore { .. })
+        ));
+        if (2..68).contains(&buf.len()) {
+            assert_eq!(boundary.offset, 2);
+            assert!(matches!(boundary.field, HeadField::Properties(66)));
+        }
+        assert_eq!(buf.as_ptr(), base);
+    }
+    buf.push(1);
+    let result = boundary.decode(&mut buf, true, None, 66).unwrap();
+    assert_eq!(result.length, 1);
+    assert_eq!(result.properties.entries().len(), 1);
+}
+#[test]
+fn rejected_head_field_does_not_advance_the_boundary() {
+    for (mut buf, previous, offset, expected) in [
+        (
+            vec![1],
+            Some(u64::MAX - 1),
+            0,
+            WireError::DeltaEncodingOverflow,
+        ),
+        (vec![0, 2], None, 1, WireError::FieldLengthExceeded),
+    ] {
+        let mut boundary = HeadBoundary::default();
+        for _ in 0..2 {
+            assert_eq!(
+                boundary.decode(&mut buf, true, previous, 1).unwrap_err(),
+                expected
+            );
+            assert_eq!(boundary.offset, offset);
+        }
+    }
+}
+
 /// Metadata access for staged codec calls. This is a poll-local snapshot.
 /// Only payload operations borrow the physical stream and enforce the
 /// persistent cursor. Their executor withdraws its registration on drop. Changing the view cannot
@@ -73,27 +214,22 @@ impl<T: Transport, C: Clock, Z: Synchronization> Drop for Registration<T, C, Z> 
         }))
     }
 }
-fn reset_code<T: Transport, Z: Synchronization>(t: &Terminal<Z, Diagnostic<T, Z>>) -> u32 {
-    match ended(t) {
-        SessionError::Stream { code } => signal(code),
-        _ => signal(StreamCode::CANCELLED),
-    }
+use data::TerminalError;
+fn reset_code<Z: Synchronization, E: TerminalError + Clone>(t: &Terminal<Z, E>) -> u32 {
+    signal(ended(t).signal().unwrap_or(StreamCode::CANCELLED))
 }
-fn ended<T: Transport, Z: Synchronization>(
-    t: &Terminal<Z, Diagnostic<T, Z>>,
-) -> SessionError<Diagnostic<T, Z>> {
+fn ended<Z: Synchronization, E: TerminalError + Clone>(t: &Terminal<Z, E>) -> E {
     t.0.with(|err| {
-        err.clone().unwrap_or(SessionError::Stream {
-            code: StreamCode::CANCELLED,
-        })
+        err.clone()
+            .unwrap_or_else(|| E::terminated(StreamCode::CANCELLED))
     })
 }
-
 /// One physical incoming subgroup with a snapshot of its subscription context.
+#[must_use = "dropping the reader stops the subgroup"]
 pub struct SubgroupReader<T: Transport, C: Clock, Z: Synchronization> {
     h: SessionHandle<T, C, Z>,
     key: SlotId,
-    terminal: Terminal<Z, Diagnostic<T, Z>>,
+    terminal: data::ReaderTerminal<T, Z>,
     cursor: Cursor,
     view: DirectAccess<StreamView>,
     header: SubgroupHeader,
@@ -105,7 +241,7 @@ pub struct SubgroupReader<T: Transport, C: Clock, Z: Synchronization> {
 }
 impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
     /// Accept the next physical subgroup whose alias is established.
-    pub async fn accept_subgroup(&self) -> SessionResult<T, Z, SubgroupReader<T, C, Z>> {
+    pub async fn accept_subgroup(&self) -> Result<SubgroupReader<T, C, Z>, WaitError> {
         let mut h = Some(self.clone());
         self.wait_for(Interest::Subgroup, |s| {
             let (&key, r) = s
@@ -182,8 +318,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
             &mut Cursor,
             &mut Context<'_>,
             &SessionHandle<T, C, Z>,
-        ) -> Poll<SessionResult<T, Z, V>>,
-    ) -> Poll<SessionResult<T, Z, V>> {
+        ) -> Poll<PayloadResult<T, V>>,
+    ) -> Poll<PayloadResult<T, V>> {
         let (target, relay) = data::Registration::pair(cx);
         let mut fresh = Some(target);
         let cx = &mut Context::from_waker(&relay);
@@ -195,11 +331,13 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                     .extend(core::mem::replace(&mut slot.waiter, fresh.take()));
                 slot.io.take()
             })
-            .ok_or_else(|| ended(&self.terminal))?;
+            .ok_or_else(|| self.terminal.read_end())?;
         let mut poison = Poison::new(&self.h);
         let v = op(&mut rx, &mut self.cursor, cx, &self.h);
         if let Poll::Ready(Err(
-            error @ (SessionError::Stream { .. } | SessionError::TransportReset { .. }),
+            error @ (ReadError::Stream { .. }
+            | ReadError::TransportReset { .. }
+            | ReadError::PeerReset { .. }),
         )) = &v
         {
             // A peer RESET ends the physical stream. Keep the diagnostic on
@@ -208,9 +346,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
             let retired = self.h.shared.with(|s| s.plane.readers.remove(&self.key));
             poison.disarm();
             if retired.is_none() {
-                return Poll::Ready(Err(ended(&self.terminal)));
+                return Poll::Ready(Err(self.terminal.read_end()));
             }
-            self.terminal.0.with(|t| *t = Some(error.clone()));
+            self.terminal
+                .0
+                .with(|t| *t = Some(data::ReaderEnd::Final(error.clone())));
             return v;
         }
         let mut io = Some(rx);
@@ -224,17 +364,23 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         });
         poison.disarm();
         if let Some(mut rx) = io {
-            self.h
-                .stop_result(rx.stop_sending(reset_code(&self.terminal)));
-            return Poll::Ready(Err(ended(&self.terminal)));
+            let error = self.terminal.read_end();
+            let code = error.signal().unwrap_or(StreamCode::CANCELLED);
+            self.h.stop_result(rx.stop_sending(signal(code)));
+            return Poll::Ready(Err(error));
         }
         v
     }
-    fn fail(&self, source: ProtocolError) -> SessionError<Diagnostic<T, Z>> {
-        self.h.change(|s, e| s.fail(source.clone(), e));
-        SessionError::Protocol { source }
+    fn fail(&mut self, source: ProtocolError) -> ReadError<SharedTransportError<T>> {
+        self.eof = true;
+        self.cursor.remaining = 0;
+        self.h.change(|s, e| {
+            s.fail(source.clone(), e);
+            s.plane.stop(self.key, StreamCode::SESSION_CLOSED, e);
+        });
+        ReadError::Protocol { source }
     }
-    async fn chunk(&mut self, max: NonZeroUsize) -> SessionResult<T, Z, Option<Bytes>> {
+    async fn chunk(&mut self, max: NonZeroUsize) -> PayloadResult<T, Option<Bytes>> {
         let _wait = Registration::new(&self.h, self.key, false);
         poll_fn(|cx| self.poll_chunk(cx, max)).await
     }
@@ -242,7 +388,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         &mut self,
         cx: &mut Context<'_>,
         max: NonZeroUsize,
-    ) -> Poll<SessionResult<T, Z, Option<Bytes>>> {
+    ) -> Poll<PayloadResult<T, Option<Bytes>>> {
         let n = self.cursor.remaining.min(max.get() as u64);
         let Some(n) = NonZeroUsize::new(n as usize) else {
             return Poll::Ready(Ok(None));
@@ -273,14 +419,18 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         fin: bool,
         active: bool,
         gaps: data::Gaps,
-    ) -> SessionResult<T, Z, ()> {
+    ) -> HeadResult<T, ()> {
         let a = TrackAlias(self.header.track_alias);
         self.h.change(|s, e| {
             let owner = s
                 .records
                 .iter()
                 .find_map(|(&n, r)| (r.receiving() && r.alias == Some(a)).then_some(n))
-                .ok_or(SessionError::RequestEnded)?;
+                .ok_or(ObjectHeadError::Track {
+                    source: TrackError::RequestEnded {
+                        source: RequestEndedError,
+                    },
+                })?;
             let object = data::Object {
                 gaps,
                 location: mystia_wire::params::Location {
@@ -303,41 +453,44 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                 reader.subgroup = object.subgroup
             }
             let result = s.facts(owner, object, true);
-            if result == Err(SessionError::MalformedTrack) {
+            if result == Err(TrackError::MalformedTrack) {
                 s.malformed(a, e)
             }
-            if result == Err(SessionError::TrackCapacity) {
+            if result == Err(TrackError::TrackCapacity) {
                 s.plane.stop(self.key, StreamCode::EXCESSIVE_LOAD, e)
             }
-            result
+            result.map_err(|source| ObjectHeadError::Track { source })
         })
     }
-    async fn head(&mut self) -> SessionResult<T, Z, Option<ObjectHead>> {
+    async fn head(&mut self) -> HeadResult<T, Option<ObjectHead>> {
         if self.eof {
             return Ok(None);
         }
         while self.cursor.remaining != 0 {
-            self.chunk(NonZeroUsize::MAX).await?;
+            self.chunk(NonZeroUsize::MAX)
+                .await
+                .map_err(|source| ObjectHeadError::Read { source })?;
         }
         let limit = self.h.shared.with(|s| s.cfg.property_size);
         let props = self.header.properties;
         let _wait = Registration::new(&self.h, self.key, false);
         let result = poll_fn(|cx| {
             self.borrow(cx, |rx, c, cx, h| {
-                c.input.poll(
-                    rx,
-                    cx,
-                    |err| h.read_failure(err),
-                    |b| {
-                        // One contiguous backing store retains the original
-                        // immutable list and all slices indexed within it.
-                        let mut prev = c.previous;
-                        ObjectHead::decode(&mut Bytes::copy_from_slice(b), props, &mut prev, limit)
-                    },
-                )
+                c.input
+                    .poll(
+                        rx,
+                        cx,
+                        |err| h.read_failure(err),
+                        |buf| c.boundary.decode(buf, props, c.previous, limit),
+                    )
+                    .map(|input| match input {
+                        Err(InputFailure::Read(error)) => Err(error),
+                        other => Ok(other),
+                    })
             })
         })
-        .await;
+        .await
+        .map_err(|source| ObjectHeadError::Read { source })?;
         match result {
             Ok(Some(head)) => {
                 self.observe(
@@ -352,9 +505,9 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                 self.cursor.remaining = head.length;
                 Ok(Some(head))
             }
-            Ok(None) if self.cursor.input.started() => {
-                Err(self.fail(ProtocolError::TruncatedObject))
-            }
+            Ok(None) if self.cursor.input.started() => Err(ObjectHeadError::Read {
+                source: self.fail(ProtocolError::TruncatedObject),
+            }),
             Ok(None) => {
                 if let Some(id) = self.cursor.previous {
                     self.observe(
@@ -369,21 +522,27 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
                 drop(self.h.shared.with(|s| s.plane.readers.remove(&self.key)));
                 Ok(None)
             }
-            Err(SessionError::Wire { source }) if source.scope() == ErrorScope::Track => {
+            Err(InputFailure::Size(source)) => Err(ObjectHeadError::Read {
+                source: self.fail(ProtocolError::FieldSize { source }),
+            }),
+            Err(InputFailure::Wire(source)) if source.scope() == ErrorScope::Track => {
                 self.h
                     .change(|s, e| s.malformed(TrackAlias(self.header.track_alias), e));
-                Err(SessionError::MalformedTrack)
+                Err(ObjectHeadError::Wire { source })
             }
-            Err(SessionError::Wire { source }) => Err(self.fail(ProtocolError::Wire { source })),
-            Err(err) => Err(err),
+            Err(InputFailure::Wire(source)) => Err(ObjectHeadError::Read {
+                source: self.fail(ProtocolError::Wire { source }),
+            }),
+            Err(InputFailure::Read(source)) => Err(ObjectHeadError::Read { source }),
         }
     }
     /// Drain an abandoned payload and decode one head. None denotes clean FIN.
-    pub async fn next(&mut self) -> SessionResult<T, Z, Option<ObjectPayload<&mut Self>>> {
+    pub async fn next(&mut self) -> HeadResult<T, Option<ObjectPayload<&mut Self>>> {
         Option::<ObjectPayload<&mut Self>>::decode_from(self).await
     }
 }
 /// A decoded head and a bounded payload. Drop to skip the remainder on next read.
+#[must_use = "dropping the payload skips its remainder"]
 pub struct ObjectPayload<S> {
     /// Absolute ID, status, property index and declared length.
     pub head: ObjectHead,
@@ -403,9 +562,9 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
     DecodeOn<&'x mut &'a mut SubgroupReader<T, C, Z>>
     for Option<ObjectPayload<&'a mut SubgroupReader<T, C, Z>>>
 {
-    type Error = SessionError<Diagnostic<T, Z>>;
+    type Error = ObjectHeadError<SharedTransportError<T>>;
     type Decoded = MaybeKeepsIo<Self>;
-    type DecodingOn = impl Future<Output = SessionResult<T, Z, Self::Decoded>>;
+    type DecodingOn = impl Future<Output = HeadResult<T, Self::Decoded>>;
     fn decode_on(io: &'x mut &'a mut SubgroupReader<T, C, Z>) -> Self::DecodingOn {
         async move {
             let head = io.head().await?;
@@ -417,16 +576,23 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
 }
 impl<T: Transport, C: Clock, Z: Synchronization> ObjectPayload<&mut SubgroupReader<T, C, Z>> {
     /// Read at most one chunk without crossing the payload boundary.
-    pub async fn read_chunk(&mut self, max: NonZeroUsize) -> SessionResult<T, Z, Option<Bytes>> {
+    pub async fn read_chunk(&mut self, max: NonZeroUsize) -> PayloadResult<T, Option<Bytes>> {
         self.io.0.chunk(max).await
     }
     /// Collect the remaining payload up to an explicit application limit.
-    pub async fn collect(mut self, limit: usize) -> SessionResult<T, Z, Bytes> {
+    pub async fn collect(
+        mut self,
+        limit: usize,
+    ) -> Result<Bytes, CollectError<SharedTransportError<T>>> {
         if self.io.0.cursor.remaining > limit as u64 {
-            return Err(SessionError::PayloadLimit { limit });
+            return Err(CollectError::PayloadLimit { limit });
         }
         let mut out = Vec::new();
-        while let Some(chunk) = self.read_chunk(NonZeroUsize::MAX).await? {
+        while let Some(chunk) = self
+            .read_chunk(NonZeroUsize::MAX)
+            .await
+            .map_err(|source| CollectError::Read { source })?
+        {
             out.extend_from_slice(&chunk)
         }
         Ok(out.into())

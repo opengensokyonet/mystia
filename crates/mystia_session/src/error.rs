@@ -1,303 +1,172 @@
 use super::*;
 use alloc::sync::Arc;
-/// One owned diagnostic. The originating session can take it once across
-/// all clones. Dropping the last clone releases an unclaimed source.
-pub struct FailureId<S, Z: Synchronization> {
-    owner: Arc<()>,
-    key: Arc<()>,
-    source: Shared<Z, Option<S>>,
+
+/// A transport failure shared by the driver and all affected observers.
+/// Clones retain the same source and compare by identity.
+pub struct SharedTransportError<T: Transport>(Arc<TransportError<T>>);
+impl<T: Transport> SharedTransportError<T> {
+    pub(super) fn new(error: TransportError<T>) -> Self {
+        Self(Arc::new(error))
+    }
 }
-impl<S, Z: Synchronization> Clone for FailureId<S, Z> {
+impl<T: Transport> AsRef<TransportError<T>> for SharedTransportError<T> {
+    fn as_ref(&self) -> &TransportError<T> {
+        &self.0
+    }
+}
+impl<T: Transport> Clone for SharedTransportError<T> {
     fn clone(&self) -> Self {
-        Self {
-            owner: self.owner.clone(),
-            key: self.key.clone(),
-            source: self.source.clone(),
-        }
+        Self(self.0.clone())
     }
 }
-impl<S, Z: Synchronization> FailureId<S, Z> {
-    pub(super) fn new(owner: Arc<()>, source: S) -> Self {
-        Self {
-            owner,
-            key: Arc::new(()),
-            source: Z::share(Some(source)),
-        }
-    }
-    pub(super) fn take(&self, owner: &Arc<()>) -> Option<S> {
-        if !Arc::ptr_eq(owner, &self.owner) {
-            return None;
-        }
-        self.source.with(Option::take)
-    }
-}
-impl<S, Z: Synchronization> core::fmt::Debug for FailureId<S, Z> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FailureId").finish_non_exhaustive()
-    }
-}
-impl<S, Z: Synchronization> PartialEq for FailureId<S, Z> {
+impl<T: Transport> PartialEq for SharedTransportError<T> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.key, &other.key)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
-impl<S, Z: Synchronization> Eq for FailureId<S, Z> {}
-/// Application-visible failures. See [`SessionResult`] for the diagnostic
-/// handle used by live sessions. Validation before startup uses `SessionError<!>`.
-#[derive(Debug, Clone, PartialEq, Eq, Snafu)]
-pub enum SessionError<F> {
-    /// The alias already names a token.
-    DuplicateAlias {
-        /// Alias number.
-        alias: u64,
-    },
-    /// No confirmed registration is available on this stream.
-    UnknownAlias {
-        /// Alias number.
-        alias: u64,
-    },
-    /// An unresolved reference prevents deletion.
-    AliasInUse {
-        /// Alias number.
-        alias: u64,
-    },
-    /// Multiple parameters resolve to the same token.
-    DuplicateToken,
-    /// Registration exceeds the peer's byte allowance.
-    TokenLimit {
-        /// Maximum registered bytes.
-        limit: u64,
-    },
-    /// Range filter allowance exceeded.
-    FilterLimit {
-        /// Maximum number of ranges.
-        limit: u64,
-    },
-    /// The session cannot send or receive fill fetch streams.
-    UnsupportedFill,
-    /// The peer settings are not available yet.
-    NotReady,
-    /// Session admission has stopped.
-    Closed,
-    /// The driver stopped before observing the end of the transport.
-    DriverDropped,
-    /// The request has already been retired.
-    RequestEnded,
-    /// The sending direction of this subgroup has ended.
-    WriterEnded,
-    /// The transport stopped accepting datagrams.
-    DatagramEnded,
-    /// A monotone identifier space was exhausted.
-    Exhausted,
-    /// Invalid outbound wire value.
-    #[snafu(transparent)]
-    Wire {
-        /// Original encoding failure.
-        source: WireError,
-    },
-    /// Peer or local stream termination.
-    Stream {
-        /// Application stream code.
-        code: StreamCode,
-    },
-    /// The payload length disagrees with the object header.
-    PayloadLength,
-    /// No requests.
-    NoRequests,
-    /// No streams.
-    NoStreams,
-    /// No waiters.
-    NoWaiters,
-    /// Message timeout.
-    MessageTimeout,
-    /// Alias timeout.
-    AliasTimeout,
-    /// Drain range.
-    DrainRange,
-    /// Reason encoding.
-    ReasonEncoding,
-    /// Migration denied.
-    MigrationDenied,
-    /// No response due.
-    NoResponseDue,
-    /// Invalid response.
-    InvalidResponse,
-    /// Update direction.
-    UpdateDirection,
-    /// NEW_GROUP_REQUEST requires dynamic groups.
-    StaticGroups,
-    /// Subscriber controlled parameter sent by a publisher.
-    SubscriberOnly {
-        /// Parameter type.
-        id: u64,
-    },
-    /// Parameter not defined for this request type.
-    UpdateParameter {
-        /// Parameter type.
-        id: u64,
-    },
-    /// Notification denied.
-    NotificationDenied,
-    /// Publication ended.
-    PublicationEnded,
-    /// Alias mismatch.
-    AliasMismatch,
-    /// Reserved namespace.
-    ReservedNamespace,
-    /// Not publishing.
-    NotPublishing,
-    /// Track capacity.
-    TrackCapacity,
-    /// A competing transport poll owns this track. Retry after it returns.
-    TrackBusy,
-    /// Duplicate subgroup.
-    DuplicateSubgroup,
-    /// First object.
-    FirstObject,
-    /// Outside range.
-    OutsideRange,
-    /// This SETUP option is derived from configuration.
-    ManagedOption {
-        /// Absolute key.
-        key: u64,
-    },
-    /// Could not encode the local control limit.
-    ControlLimitEncoding,
-    /// The encoded control limit is too long.
-    ControlLimitLength,
-    /// Encode frame.
-    EncodeFrame,
-    /// Wait limit.
-    WaitLimit,
-    /// Request limit.
-    RequestLimit,
-    /// Stream limit.
-    StreamLimit,
-    /// Command limit.
-    CommandLimit,
-    /// Datagram limit.
-    DatagramLimit,
-    /// Datagram bytes.
-    DatagramBytes,
-
-    /// Close failed.
-    CloseFailed {
-        /// Key of the original transport error.
-        failure: F,
-    },
-    /// Open failed.
-    OpenFailed {
-        /// Key of the original transport error.
-        failure: F,
-    },
-    /// Read failed.
-    ReadFailed {
-        /// Key of the original transport error.
-        failure: F,
-    },
-    /// Write failed.
-    WriteFailed {
-        /// Key of the original transport error.
-        failure: F,
-    },
-    /// A stream was reset with an unmapped transport code.
-    TransportReset {
-        /// Key of the original transport error.
-        failure: F,
-        /// Original transport signal.
-        code: u64,
-    },
-    /// The peer stopped a stream with an unmapped transport code.
-    TransportStop {
-        /// Key of the original transport error.
-        failure: F,
-        /// Original transport signal.
-        code: u64,
-    },
-
-    /// Peer migrating.
-    PeerMigrating,
-    /// Datagram shape.
-    DatagramShape,
-    /// Update budget.
-    UpdateBudget {
-        /// Updates.
-        updates: usize,
-        /// Events.
-        events: usize,
-    },
-    /// Message limit.
-    MessageLimit {
-        /// Limit.
-        limit: u64,
-    },
-    /// Close code.
-    CloseCode {
-        /// Code.
-        code: Code,
-    },
-    /// Reason length.
-    ReasonLength {
-        /// Size.
-        size: usize,
-    },
-    /// Payload limit.
-    PayloadLimit {
-        /// Limit.
-        limit: usize,
-    },
-    /// Update limit.
-    UpdateLimit {
-        /// Limit.
-        limit: u64,
-    },
-    /// Invalid rejection.
-    InvalidRejection {
-        /// Code.
-        code: RequestCode,
-    },
-    /// Property limit.
-    PropertyLimit {
-        /// Limit.
-        limit: u64,
-    },
-    /// Datagram send.
-    DatagramSend {
-        /// Key of the original transport error.
-        failure: F,
-        /// Kind.
-        kind: mystia_transport::DatagramErrorKind,
-        /// Size.
-        size: usize,
-    },
-    /// A remote protocol violation ended the session.
-    #[snafu(display("peer protocol violation"))]
-    Protocol {
-        /// Original violation, before projection to a close code.
-        source: ProtocolError,
-    },
-    /// The local SETUP options are invalid.
-    #[snafu(display("invalid local setup"))]
-    LocalSetup {
-        /// Failed option rule.
-        source: SetupError,
-    },
-    /// Explicit largest object predates a published object.
-    StaleLargest {
-        /// Minimum permitted position.
-        minimum: mystia_wire::params::Location,
-    },
-    /// The subscription was malformed.
-    MalformedTrack,
+impl<T: Transport> Eq for SharedTransportError<T> {}
+impl<T: Transport> core::fmt::Debug for SharedTransportError<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_ref(), f)
+    }
 }
+impl<T: Transport> core::fmt::Display for SharedTransportError<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self.as_ref(), f)
+    }
+}
+impl<T: Transport> core::error::Error for SharedTransportError<T> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        core::error::Error::source(self.as_ref())
+    }
+}
+/// Session admission has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("session admission has stopped"))]
+pub struct ClosedError;
+/// Concurrent session wait limit reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("concurrent session wait limit reached"))]
+pub struct WaitLimitError;
+/// Request has already been retired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("request has already been retired"))]
+pub struct RequestEndedError;
+/// No request or update awaits a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("no request or update awaits a response"))]
+pub struct NoResponseDueError;
+/// Outbound command queue is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("outbound command queue is full"))]
+pub struct CommandLimitError;
+/// Identifier space exhausted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("identifier space exhausted"))]
+pub struct ExhaustedError;
+/// Publication has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("publication has ended"))]
+pub struct PublicationEndedError;
+/// Request is not publishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("request is not publishing"))]
+pub struct NotPublishingError;
+/// Object is outside the subscribed range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("object is outside the subscribed range"))]
+pub struct OutsideRangeError;
+/// Subgroup is already open or complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("subgroup is already open or complete"))]
+pub struct DuplicateSubgroupError;
+/// An object exceeded the configured property block size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("property block exceeds {limit} bytes"))]
+pub struct PropertyLimitError {
+    /// Limit.
+    pub limit: u64,
+}
+/// The announced largest object predates a committed object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("largest object precedes {minimum:?}"))]
+pub struct StaleLargestError {
+    /// Minimum permitted position.
+    pub minimum: mystia_wire::params::Location,
+}
+/// A local or peer application signal terminated the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("stream terminated with code {code:?}"))]
+pub struct StreamError {
+    /// Application stream code.
+    pub code: StreamCode,
+}
+/// The update budget exceeds the event queue capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("{updates} updates exceed the queue capacity of {events} events"))]
+pub struct UpdateBudgetError {
+    pub(super) updates: usize,
+    pub(super) events: usize,
+}
+impl UpdateBudgetError {
+    /// Configured maximum number of updates.
+    pub fn updates(&self) -> usize {
+        self.updates
+    }
+    /// Configured event capacity.
+    pub fn events(&self) -> usize {
+        self.events
+    }
+}
+/// The configured message limit is below the protocol minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("message limit {limit} is below 65535"))]
+pub struct MessageLimitError {
+    pub(super) limit: u64,
+}
+impl MessageLimitError {
+    /// Configured message size in bytes.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+}
+/// The application close code does not fit the transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("close code {code:?} exceeds the transport range"))]
+pub struct CloseCodeError {
+    pub(super) code: Code,
+}
+impl CloseCodeError {
+    /// Original application signal.
+    pub fn code(&self) -> Code {
+        self.code
+    }
+}
+/// The close reason exceeds the transport limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("close reason of {size} bytes exceeds 1024 bytes"))]
+pub struct ReasonLengthError {
+    pub(super) size: usize,
+}
+impl ReasonLengthError {
+    /// Length of the supplied reason in bytes.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+mod objects;
+mod operations;
+pub use objects::*;
+pub use operations::*;
 /// Session construction can fail before a handle exists to own diagnostics.
 #[derive(Debug, Snafu)]
+#[non_exhaustive]
 pub enum StartError<E: core::error::Error + 'static> {
     /// Local configuration or SETUP encoding failed.
-    #[snafu(transparent)]
+    #[snafu(display("invalid session configuration"))]
     Setup {
         /// Specific validation rule.
-        source: SessionError<!>,
+        source: ConfigError,
     },
     /// Datagram support was absent or the transport already ended.
     #[snafu(display("checking negotiated datagram support failed"))]
@@ -307,7 +176,8 @@ pub enum StartError<E: core::error::Error + 'static> {
     },
 }
 /// Original failure retained separately from the protocol action.
-/// Taking it transfers ownership without imposing Clone on transport errors.
+/// Observers can share the cause without cloning the underlying error.
+#[non_exhaustive]
 pub enum TransportError<T: Transport> {
     /// Outgoing stream failed to open.
     Open(T::Error),
@@ -386,45 +256,47 @@ impl<T: Transport> core::error::Error for TransportError<T> {
     }
 }
 
-#[test]
-fn last_failure_handle_releases_its_source() {
-    let owner = Arc::new(());
-    let probe = Arc::new(());
-    let id = FailureId::<_, RefCellSynchronization>::new(owner.clone(), probe.clone());
-    let other = id.clone();
-    drop(id);
-    assert_eq!(Arc::strong_count(&probe), 2);
-    assert!(other.take(&Arc::new(())).is_none());
-    drop(other);
-    assert_eq!(Arc::strong_count(&probe), 1);
-}
-
 /// An option rejected while validating either endpoint's SETUP.
+///
+/// Token decoding requires explicit SETUP context.
+///
+/// ```compile_fail,E0277
+/// use mystia_session::SetupError;
+/// use mystia_wire::WireError;
+/// let _: SetupError = WireError::MalformedAuthToken.into();
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Snafu)]
 #[snafu(module)]
 pub enum SetupError {
     /// PATH is forbidden for this role or transport.
+    #[snafu(display("PATH is forbidden for this role or transport"))]
     PathForbidden,
     /// AUTHORITY is forbidden for this role or transport.
+    #[snafu(display("AUTHORITY is forbidden for this role or transport"))]
     AuthorityForbidden,
     /// Invalid URI path.
+    #[snafu(display("invalid URI path"))]
     MalformedPath,
     /// Invalid URI authority.
+    #[snafu(display("invalid URI authority"))]
     MalformedAuthority,
     /// An authorization token could not be decoded.
-    #[snafu(context(false), display("invalid setup token"))]
+    #[snafu(display("invalid setup token"))]
     Token {
         /// Original encoding failure.
         source: WireError,
     },
     /// Multiple options carry the same token.
+    #[snafu(display("multiple options carry the same token"))]
     DuplicateToken,
     /// A client referred to an alias during SETUP.
+    #[snafu(display("a client referred to an alias during SETUP"))]
     ClientAlias {
         /// Offending alias.
         alias: u64,
     },
     /// A server referred to an unknown alias during SETUP.
+    #[snafu(display("a server referred to an unknown alias during SETUP"))]
     UnknownAlias {
         /// Offending alias.
         alias: u64,
@@ -449,6 +321,38 @@ impl SetupError {
 #[derive(Debug, Clone, PartialEq, Eq, Snafu)]
 #[snafu(module)]
 pub enum ProtocolError {
+    /// Applying SETUP token registrations failed.
+    #[snafu(display("SETUP token registration failed"))]
+    SetupToken {
+        /// Token rule that rejected the registration.
+        source: ParameterError,
+    },
+    /// A peer field cannot be represented on this platform.
+    #[snafu(display("field exceeds address space"))]
+    FieldSize {
+        /// Original conversion failure.
+        source: core::num::TryFromIntError,
+    },
+    /// An automatic control or request reply could not be encoded.
+    #[snafu(display("encoding an automatic reply failed"))]
+    ControlEncoding {
+        /// Original wire failure.
+        source: WireError,
+    },
+    /// The control stream stopped during a write.
+    #[snafu(display("control stream stopped with code {code:?}"))]
+    ControlStopped {
+        /// Stream signal observed before session closure.
+        code: StreamCode,
+    },
+    /// A request update violates the parameter rules.
+    #[snafu(display("invalid update parameter {id}"))]
+    UpdateParameter {
+        /// Absolute parameter key.
+        id: u64,
+        /// Rejected update rule.
+        source: UpdateParameterError,
+    },
     /// Decoding or validating an inbound wire value failed.
     #[snafu(display("invalid inbound wire value"))]
     Wire {
@@ -462,45 +366,61 @@ pub enum ProtocolError {
         source: SetupError,
     },
     /// A control stream was opened twice.
+    #[snafu(display("a control stream was opened twice"))]
     DuplicateControl,
     /// A stream ended inside an object.
+    #[snafu(display("a stream ended inside an object"))]
     TruncatedObject,
     /// A request stream ended inside a message.
+    #[snafu(display("a request stream ended inside a message"))]
     TruncatedMessage,
     /// A track alias was assigned to different tracks.
+    #[snafu(display("a track alias was assigned to different tracks"))]
     DuplicateTrackAlias {
         /// Conflicting alias.
         alias: TrackAlias,
     },
     /// The peer used an invalid request identifier.
+    #[snafu(display("the peer used an invalid request identifier"))]
     InvalidRequestId {
         /// Offending identifier.
         id: RequestId,
     },
     /// An unexpected message arrived in this state.
+    #[snafu(display("an unexpected message arrived in this state"))]
     UnexpectedMessage,
     /// A client supplied a GOAWAY URI.
+    #[snafu(display("a client supplied a GOAWAY URI"))]
     ClientGoawayUri,
     /// A request initiator sent GOAWAY on its own stream.
+    #[snafu(display("a request initiator sent GOAWAY on its own stream"))]
     InitiatorGoaway,
     /// The subscriber sent a publication notification.
+    #[snafu(display("the subscriber sent a publication notification"))]
     SubscriberNotification,
     /// A notification violated the negotiated parameters.
+    #[snafu(display("a notification violated the negotiated parameters"))]
     InvalidNotification,
     /// REQUEST_OK included unexpected properties.
+    #[snafu(display("REQUEST_OK included unexpected properties"))]
     ResponseProperties,
     /// The peer used a rejection code invalid for the request.
+    #[snafu(display("the peer used a rejection code invalid for the request"))]
     InvalidRejection {
         /// Offending rejection.
         code: RequestCode,
     },
     /// PUBLISH_DONE failed to indicate an update failure.
+    #[snafu(display("PUBLISH_DONE failed to indicate an update failure"))]
     UpdateStatus,
     /// Too many unanswered updates.
+    #[snafu(display("too many unanswered updates"))]
     TooManyUpdates,
     /// Token registration exceeded the advertised zero budget.
+    #[snafu(display("token registration exceeded the advertised zero budget"))]
     TokenOverflow,
     /// An authorization token referred to an unknown alias.
+    #[snafu(display("an authorization token referred to an unknown alias"))]
     UnknownTokenAlias {
         /// Offending alias.
         alias: u64,
@@ -517,6 +437,14 @@ impl ProtocolError {
     pub fn code(&self) -> Code {
         match self {
             Self::Wire { source } => wire_code(source),
+            Self::SetupToken {
+                source: ParameterError::DuplicateAlias { .. },
+            } => Code::DUPLICATE_AUTH_TOKEN_ALIAS,
+            Self::SetupToken { .. } => Code::MALFORMED_AUTH_TOKEN,
+            Self::FieldSize { .. } => Code::FIELD_LENGTH_EXCEEDED,
+            Self::ControlEncoding { .. } => Code::INTERNAL_ERROR,
+            Self::ControlStopped { .. } => Code::CLOSED_CONTROL_STREAM,
+            Self::UpdateParameter { .. } => Code::INVALID_PARAMETER,
             Self::Setup { source } => source.code(),
             Self::DuplicateControl | Self::InitiatorGoaway | Self::UpdateStatus => {
                 Code::PROTOCOL_VIOLATION
@@ -532,6 +460,113 @@ impl ProtocolError {
             Self::TooManyUpdates => Code::TOO_MANY_REQUEST_UPDATES,
             Self::TokenOverflow => Code::AUTH_TOKEN_CACHE_OVERFLOW,
             Self::UnknownTokenAlias { .. } => Code::UNKNOWN_AUTH_TOKEN_ALIAS,
+        }
+    }
+}
+
+impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
+    /// Read the oldest retained FIN outcome. The last cfg.streams
+    /// observations are retained even after their request is retired.
+    pub fn take_delivery(&self) -> Option<DeliveryReport<SharedTransportError<T>>> {
+        self.shared.with(|s| s.deliveries.pop_front())
+    }
+    /// Unsolicited driver diagnostics, including SETUP and physical teardown.
+    /// Retains the latest cfg.streams entries independently of operation errors.
+    pub fn take_driver_failure(&self) -> Option<TransportError<T>> {
+        self.shared.with(|s| s.driver_errors.pop_front())
+    }
+    pub(super) fn report(&self, source: TransportError<T>) {
+        drop(self.shared.with(|s| {
+            let old = if s.driver_errors.len() >= s.cfg.streams {
+                s.driver_errors.pop_front()
+            } else {
+                None
+            };
+            s.driver_errors.push_back(source);
+            old
+        }))
+    }
+    pub(super) fn bind(&self, source: TransportError<T>) -> SharedTransportError<T> {
+        SharedTransportError::new(source)
+    }
+    pub(super) fn driver_read(
+        &self,
+        err: <T::Receive as ReceiveStream>::ReadError,
+    ) -> ReadError<!> {
+        let code = match T::Receive::peer_reset_code(&err) {
+            mystia_transport::Observation::Application(n) => {
+                return ReadError::Stream {
+                    source: StreamError {
+                        code: StreamCode(n),
+                    },
+                };
+            }
+            mystia_transport::Observation::Transport { code, .. } => Some(code),
+            _ => None,
+        };
+        self.report(if let Some(code) = code {
+            TransportError::Reset { code, source: err }
+        } else {
+            TransportError::Read(err)
+        });
+        ReadError::Stream {
+            source: StreamError {
+                code: StreamCode::CANCELLED,
+            },
+        }
+    }
+    pub(super) fn read_failure(
+        &self,
+        err: <T::Receive as ReceiveStream>::ReadError,
+    ) -> ReadError<SharedTransportError<T>> {
+        match T::Receive::peer_reset_code(&err) {
+            mystia_transport::Observation::Application(code) => ReadError::PeerReset {
+                code: StreamCode(code),
+                source: self.bind(TransportError::Read(err)),
+            },
+            mystia_transport::Observation::Transport { code, .. } => ReadError::TransportReset {
+                code,
+                source: self.bind(TransportError::Reset { code, source: err }),
+            },
+            _ => ReadError::ReadFailed {
+                source: self.bind(TransportError::Read(err)),
+            },
+        }
+    }
+    pub(super) fn write_failure(
+        &self,
+        source: <T::Send as SendStream>::WriteError,
+    ) -> WriteError<SharedTransportError<T>> {
+        match T::Send::peer_stop_code(&source) {
+            mystia_transport::Observation::Application(code) => WriteError::PeerStop {
+                code: StreamCode(code),
+                source: self.bind(TransportError::Write(source)),
+            },
+            mystia_transport::Observation::Transport { code, .. } => WriteError::TransportStop {
+                code,
+                source: self.bind(TransportError::Stop { code, source }),
+            },
+            _ => WriteError::WriteFailed {
+                source: self.bind(TransportError::Write(source)),
+            },
+        }
+    }
+    pub(super) fn reset_result(
+        &self,
+        result: core::result::Result<(), <T::Send as SendStream>::WriteError>,
+    ) {
+        if let Err(source) = result {
+            self.change(|s, e| s.fail(Code::INTERNAL_ERROR, e));
+            self.report(TransportError::ResetSend(source));
+        }
+    }
+    pub(super) fn stop_result(
+        &self,
+        result: core::result::Result<(), <T::Receive as ReceiveStream>::ReadError>,
+    ) {
+        if let Err(source) = result {
+            self.change(|s, e| s.fail(Code::INTERNAL_ERROR, e));
+            self.report(TransportError::StopReceive(source));
         }
     }
 }

@@ -229,7 +229,7 @@ pub(super) struct Command {
     timeout: Option<u64>,
 }
 impl Command {
-    fn new<F>(m: &Message, limit: u64) -> Result<Self, F> {
+    fn new(m: &Message, limit: u64) -> Result<Self, WireError> {
         Ok(Self {
             bytes: frame(m, limit)?,
             commit: Commit::Other,
@@ -381,12 +381,12 @@ impl<I, Z: Synchronization> Record<I, Z> {
             }
         }
     }
-    fn include_largest<F>(&self, p: &mut Vec<Parameter>) -> Result<(), F> {
+    fn include_largest(&self, p: &mut Vec<Parameter>) -> Result<(), StaleLargestError> {
         if let Some(minimum) = self.largest
             && p.iter()
                 .any(|v| matches!(v,Parameter::LargestObject(l) if *l<minimum))
         {
-            return Err(SessionError::StaleLargest { minimum });
+            return Err(StaleLargestError { minimum });
         }
         if let Some(location) = self.largest
             && !p.iter().any(|v| v.id() == LARGEST_OBJECT)
@@ -409,11 +409,17 @@ impl<I, Z: Synchronization> Record<I, Z> {
     fn namespace(&self) -> bool {
         matches!(self.initial, Message::PublishNamespace { .. })
     }
-    fn check_update_parameter<F>(&self, p: &Parameter, from_publisher: bool) -> Result<(), F> {
+    fn check_update_parameter(
+        &self,
+        p: &Parameter,
+        from_publisher: bool,
+    ) -> Result<(), UpdateParameterError> {
         use Parameter::*;
         match p {
             AuthorizationToken(_) => (),
-            _ if self.namespace() => return Err(SessionError::UpdateParameter { id: p.id() }),
+            _ if self.namespace() => {
+                return Err(UpdateParameterError::UpdateParameter { id: p.id() });
+            }
             ObjectDeliveryTimeout(_)
             | SubgroupDeliveryTimeout(_)
             | SubscriberPriority(_)
@@ -426,16 +432,18 @@ impl<I, Z: Synchronization> Record<I, Z> {
             | ObjectPropertyFilter(_)
                 if !from_publisher => {}
             NewGroupRequest(_) if !from_publisher && self.dynamic => (),
-            NewGroupRequest(_) if !from_publisher => return Err(SessionError::StaticGroups),
+            NewGroupRequest(_) if !from_publisher => {
+                return Err(UpdateParameterError::StaticGroups);
+            }
             Paused(_)
             | NewGroupRequest(_)
             | SubgroupFilter(_)
             | ObjectIdFilter(_)
             | PriorityFilter(_)
             | ObjectPropertyFilter(_) => {
-                return Err(SessionError::SubscriberOnly { id: p.id() });
+                return Err(UpdateParameterError::SubscriberOnly { id: p.id() });
             }
-            _ => return Err(SessionError::UpdateParameter { id: p.id() }),
+            _ => return Err(UpdateParameterError::UpdateParameter { id: p.id() }),
         }
         Ok(())
     }
@@ -551,7 +559,7 @@ impl<I, Z: Synchronization> Record<I, Z> {
             self.phase = Phase::UpdateFailed
         }
     }
-    fn reject<F>(&mut self, code: RequestCode, limit: u64) -> Result<(), F> {
+    fn reject(&mut self, code: RequestCode, limit: u64) -> Result<(), WireError> {
         let mut err = failure(code);
         if code == RequestCode::UNSUPPORTED_EXTENSION
             && let Message::Publish {

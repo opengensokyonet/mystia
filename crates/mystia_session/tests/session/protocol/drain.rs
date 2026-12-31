@@ -47,7 +47,9 @@ fn rejected_update_survives_immediate_drop() {
         if !namespace {
             assert!(matches!(
                 ready(req.open_subgroup(header(0))),
-                Err(SessionError::NotPublishing)
+                Err(OpenSubgroupError::NotPublishing {
+                    source: NotPublishingError
+                })
             ))
         }
         drop(req);
@@ -112,7 +114,7 @@ fn failed_fill_does_not_absorb_pipeline_or_close_session() {
         ]
     ));
     let _next = r.request(subscribe(6));
-    ready(r.end.h.accept_request()).unwrap();
+    drop(ready(r.end.h.accept_request()).unwrap());
 }
 #[test]
 fn done_waits_for_inflight_response() {
@@ -168,7 +170,7 @@ fn orphaned_update_after_done_has_a_reclamation_deadline() {
     r.end.pump();
     assert!(r.clock.0.lock().unwrap().timers.is_empty());
     let _next = r.request(subscribe(4));
-    ready(r.end.h.accept_request()).unwrap();
+    drop(ready(r.end.h.accept_request()).unwrap());
 }
 #[test]
 fn full_admission_still_checks_first_message() {
@@ -242,7 +244,9 @@ fn unsent_alias_registration_and_deletion_are_reversible() {
             use_alias.clone(),
             P::AuthorizationToken(b(&[3, 0, 3]))
         ]),
-        Err(SessionError::DuplicateToken)
+        Err(UpdateError::Parameters {
+            source: ParameterError::DuplicateToken
+        })
     ));
     b_req
         .update(vec![P::AuthorizationToken(b(&[0, 7]))])
@@ -397,7 +401,9 @@ fn rejected_fill_uses_no_update_credit_id_or_token_slot() {
     let (mut tx, mut s) = pipeline(&mut r, 2);
     assert_eq!(
         tx.update(vec![register(), P::FillParameters(vec![P::GroupOrder(1)])]),
-        Err(SessionError::UnsupportedFill)
+        Err(UpdateError::Parameters {
+            source: ParameterError::UnsupportedFill
+        })
     );
     assert_eq!(tx.update(vec![register()]), Ok(RequestId::from(7)));
     r.end.pump();
@@ -692,7 +698,9 @@ fn update_registration(second: M, third: bool) {
     }
     assert!(matches!(
         ready(r.end.h.subscribe(track(), vec![reference()])),
-        Err(SessionError::UnknownAlias { alias: 7 })
+        Err(OpenRequestError::Parameters {
+            source: ParameterError::UnknownAlias { alias: 7 }
+        })
     ));
     if third {
         send(&mut s, failure());
@@ -715,7 +723,9 @@ fn update_registration(second: M, third: bool) {
     } else {
         assert!(matches!(
             use_alias,
-            Err(SessionError::UnknownAlias { alias: 7 })
+            Err(OpenRequestError::Parameters {
+                source: ParameterError::UnknownAlias { alias: 7 }
+            })
         ));
     }
     assert_eq!(r.end.h.end(), None);
@@ -856,7 +866,9 @@ fn blocked_update(prefix: usize) {
         assert_eq!(read_byte(&mut s.receive), Poll::Pending);
         assert!(matches!(
             ready(r.end.h.subscribe(track(), vec![reference()])),
-            Err(SessionError::UnknownAlias { alias: 7 })
+            Err(OpenRequestError::Parameters {
+                source: ParameterError::UnknownAlias { alias: 7 }
+            })
         ));
         send(&mut s, failure());
         s.send.finish().unwrap();

@@ -19,101 +19,136 @@ pub enum ErrorScope {
     Track,
 }
 /// A wire failure and its recovery scope.
+///
+/// The caller must distinguish a property violation from a sequence failure.
+///
+/// ```compile_fail,E0277
+/// use mystia_wire::{WireError, kvp::SequenceError};
+/// let _: WireError = SequenceError::OutOfOrder.into();
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Snafu)]
 #[snafu(module)]
 pub enum WireError {
     /// A stream header has not arrived in full.
+    #[snafu(display("a stream header has not arrived in full"))]
     NeedMore {
         /// Additional bytes needed for the current field.
         missing: u64,
     },
     /// A field extends beyond a complete, bounded value.
+    #[snafu(display("a field extends beyond a complete, bounded value"))]
     Truncated {
         /// Byte deficit at the offending field.
         missing: u64,
     },
     /// The bounded object serialization ended inside a field.
+    #[snafu(display("the bounded object serialization ended inside a field"))]
     TruncatedObjectField {
         /// Byte deficit at the offending field.
         missing: u64,
     },
     /// A status datagram contained extra bytes.
+    #[snafu(display("a status datagram contained extra bytes"))]
     TrailingObjectBytes,
     /// The immutable list ended inside a field (§10.7).
+    #[snafu(display("the immutable list ended inside a field (§10.7)"))]
     TruncatedImmutable {
         /// Byte deficit at the offending field.
         missing: u64,
     },
     /// A property violates the track or object rules.
+    #[snafu(display("a property violates the track or object rules"))]
     Property {
         /// Property sequence violation.
         source: SequenceError,
     },
     /// A track-scoped name must have at least one byte.
+    #[snafu(display("a track-scoped name must have at least one byte"))]
     EmptyTrackName,
     /// A namespace-scoped redirect supplied a track name.
+    #[snafu(display("a namespace-scoped redirect supplied a track name"))]
     UnexpectedTrackName,
     /// A server received a redirect to a different URI.
+    #[snafu(display("a server received a redirect to a different URI"))]
     RedirectRole,
 
     /// Unexpected bytes after a complete body.
+    #[snafu(display("unexpected bytes after a complete body"))]
     Trailing,
     /// A field exceeded its protocol limit.
+    #[snafu(display("a field exceeded its protocol limit"))]
     FieldLengthExceeded,
     /// Addition of a delta overflowed.
+    #[snafu(display("addition of a delta overflowed"))]
     DeltaEncodingOverflow,
     /// Unrecognized control message.
+    #[snafu(display("unrecognized control message"))]
     UnexpectedMessage {
         /// Raw type.
         id: u64,
     },
     /// Unknown message parameter.
+    #[snafu(display("unknown message parameter"))]
     UnknownParameter {
         /// Absolute type.
         id: u64,
     },
     /// Duplicate single-valued parameter.
+    #[snafu(display("duplicate single-valued parameter"))]
     DuplicateParameter {
         /// Absolute type.
         id: u64,
     },
     /// The parameter has an invalid value or scope.
+    #[snafu(display("the parameter has an invalid value or scope"))]
     InvalidParameter {
         /// Absolute type.
         id: u64,
     },
     /// An invalid range requires a request error.
+    #[snafu(display("an invalid range requires a request error"))]
     InvalidFilter,
     /// An authorization token has invalid structure.
+    #[snafu(display("an authorization token has invalid structure"))]
     MalformedAuthToken,
     /// A known option has the wrong serialization.
+    #[snafu(display("a known option has the wrong serialization"))]
     MalformedKeyValue,
     /// Invalid namespace structure.
+    #[snafu(display("invalid namespace structure"))]
     InvalidTrackNamespace,
     /// A reason phrase is not UTF-8.
+    #[snafu(display("a reason phrase is not UTF-8"))]
     Reason {
         /// UTF-8 diagnostics.
         source: core::str::Utf8Error,
     },
     /// A mandatory redirect target is missing.
+    #[snafu(display("a mandatory redirect target is missing"))]
     MissingRedirect,
     /// A key sequence violates its registry.
-    #[snafu(transparent)]
+    #[snafu(display("invalid key sequence"))]
     Sequence {
         /// Sequence diagnostics.
         source: SequenceError,
     },
     /// Unknown stream or datagram type or invalid flags.
+    #[snafu(display("unknown stream or datagram type or invalid flags"))]
     InvalidStreamHeader,
     /// Unknown or inconsistent object status.
+    #[snafu(display("unknown or inconsistent object status"))]
     InvalidObjectStatus,
     /// A datagram sets the property flag with zero length.
+    #[snafu(display("a datagram sets the property flag with zero length"))]
     EmptyDatagramProperties,
     /// A subgroup disallows properties.
+    #[snafu(display("a subgroup disallows properties"))]
     PropertiesDisabled,
     /// An object ID must strictly increase.
+    #[snafu(display("an object ID must strictly increase"))]
     ObjectOrder,
     /// Message parameters must be sorted by type.
+    #[snafu(display("message parameters must be sorted by type"))]
     ParameterOrder,
 }
 impl WireError {

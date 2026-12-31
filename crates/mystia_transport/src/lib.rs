@@ -173,8 +173,10 @@ pub trait ReliableReset: SendStream {
 #[derive(Debug, Snafu)]
 pub enum DatagramLimitsError<E> {
     /// The peer did not negotiate datagrams.
+    #[snafu(display("the peer did not negotiate datagrams"))]
     Unsupported,
     /// The session no longer accepts work.
+    #[snafu(display("the session no longer accepts work"))]
     Ended {
         /// Original transport reason.
         source: E,

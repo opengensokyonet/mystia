@@ -146,6 +146,7 @@ impl Default for Config {
 #[snafu(module)]
 pub enum CloseError {
     /// The initiating endpoint supplied a close signal.
+    #[snafu(display("the initiating endpoint supplied a close signal"))]
     Signal {
         /// Original code and namespace.
         code: PeerCode,
@@ -153,6 +154,7 @@ pub enum CloseError {
         reason: Bytes,
     },
     /// Injected loss of the transport without a close signal.
+    #[snafu(display("injected loss of the transport without a close signal"))]
     InjectedFailure,
 }
 /// Transport and fault-injection failures.
@@ -160,47 +162,61 @@ pub enum CloseError {
 #[snafu(module)]
 pub enum MemoryError {
     /// A reset was refused before changing the stream.
+    #[snafu(display("a reset was refused before changing the stream"))]
     ResetRefused,
     /// A FIN was refused before changing the stream.
+    #[snafu(display("a FIN was refused before changing the stream"))]
     FinishRefused,
     /// Injected acknowledgement failure.
+    #[snafu(display("injected acknowledgement failure"))]
     AckFailed,
     /// No further admission on this session.
+    #[snafu(display("no further admission on this session"))]
     Closed {
         /// The shutdown cause observed when the operation failed.
         source: CloseError,
     },
     /// Stream ID space exhausted.
+    #[snafu(display("stream ID space exhausted"))]
     Exhausted,
     /// Operation requires an open direction.
+    #[snafu(display("operation requires an open direction"))]
     Finished,
     /// Peer reset the stream.
+    #[snafu(display("peer reset the stream"))]
     Reset {
         /// Peer code and namespace.
         code: PeerCode,
     },
     /// Peer sent STOP_SENDING.
+    #[snafu(display("peer sent STOP_SENDING"))]
     Stopped {
         /// Peer code and namespace.
         code: PeerCode,
     },
     /// Reset offset exceeds accepted application bytes.
+    #[snafu(display("reset offset exceeds accepted application bytes"))]
     InvalidOffset,
     /// Reliable resets disabled.
+    #[snafu(display("reliable resets disabled"))]
     ResetUnsupported,
     /// Peer disabled datagrams.
+    #[snafu(display("peer disabled datagrams"))]
     DatagramUnsupported,
     /// The incoming datagram queue has insufficient space.
+    #[snafu(display("the incoming datagram queue has insufficient space"))]
     QueueFull {
         /// Remaining bytes including the per-item cost.
         available: usize,
     },
     /// Datagram exceeds the current payload capacity.
+    #[snafu(display("datagram exceeds the current payload capacity"))]
     TooLarge {
         /// Current capacity.
         limit: usize,
     },
     /// Stream byte offset would overflow.
+    #[snafu(display("stream byte offset would overflow"))]
     OffsetOverflow,
 }
 /// A simulated peer signal. Injection can exercise codes wider than local sends.
@@ -345,6 +361,7 @@ impl State {
     }
 }
 /// One endpoint. Clones share admission, stream queues and shutdown.
+#[must_use = "keep the endpoint to drive the transport"]
 pub struct MemoryTransport<Z: Synchronization> {
     shared: Shared<Z>,
     side: usize,
@@ -358,6 +375,7 @@ impl<Z: Synchronization> Clone for MemoryTransport<Z> {
     }
 }
 /// Two connected endpoints with symmetric initial settings.
+#[must_use = "retain both endpoints to exchange streams and datagrams"]
 pub struct Pair<Z: Synchronization> {
     /// First endpoint.
     pub first: MemoryTransport<Z>,

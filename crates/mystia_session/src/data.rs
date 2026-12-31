@@ -10,9 +10,9 @@ pub(super) use packet::Packets;
 pub(crate) use track::{Facts, Gaps, Object, StagedHistory, StreamStart};
 
 impl Config {
-    pub(crate) fn check_property_size<F>(&self, size: u64) -> Result<(), F> {
+    pub(crate) fn check_property_size(&self, size: u64) -> Result<(), PropertyLimitError> {
         if size > self.property_size {
-            return Err(SessionError::PropertyLimit {
+            return Err(PropertyLimitError {
                 limit: self.property_size,
             });
         }
@@ -84,7 +84,31 @@ impl Limits {
         self.object.max(self.subgroup)
     }
 }
-pub(super) struct Terminal<Z: Synchronization, F>(pub Shared<Z, Option<SessionError<F>>>);
+pub(crate) trait TerminalError {
+    fn terminated(code: StreamCode) -> Self;
+    fn signal(&self) -> Option<StreamCode>;
+}
+macro_rules! terminal {
+    ($name:ident) => {
+        impl<F> TerminalError for $name<F> {
+            fn terminated(code: StreamCode) -> Self {
+                Self::Stream {
+                    source: StreamError { code },
+                }
+            }
+            fn signal(&self) -> Option<StreamCode> {
+                if let Self::Stream { source } = self {
+                    Some(source.code)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+}
+terminal!(ReadError);
+terminal!(WriteError);
+pub(super) struct Terminal<Z: Synchronization, F>(pub Shared<Z, Option<F>>);
 impl<Z: Synchronization, F> Clone for Terminal<Z, F> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -138,16 +162,56 @@ impl<S, Z: Synchronization, F> Slot<S, Z, F> {
             priority,
         }
     }
-    fn end<T: Transport>(self, code: StreamCode, e: &mut Effects<T, Z>) -> Option<S> {
-        self.terminal
-            .0
-            .with(|v| *v = Some(SessionError::Stream { code }));
+    fn end<T: Transport>(self, cause: F, e: &mut Effects<T, Z>) -> Option<S> {
+        self.terminal.0.with(|v| *v = Some(cause));
         e.notify_io.extend(self.waiter);
         self.io
     }
 }
+// A claimed reader may observe a terminal cause while the evicted
+// endpoint is checked outside the session borrow. The first observation
+// commits the local signal if the transport check has not completed yet.
+pub(super) enum ReaderEnd<F> {
+    Evicting,
+    Final(ReadError<F>),
+}
+pub(super) type ReaderTerminal<T, Z> = Terminal<Z, ReaderEnd<SharedTransportError<T>>>;
+
+impl<F> ReaderEnd<F> {
+    fn finalize(&mut self, observed: &mut Option<ReadError<F>>) {
+        if matches!(self, Self::Evicting) {
+            *self = Self::Final(
+                observed
+                    .take()
+                    .unwrap_or_else(|| ReadError::terminated(StreamCode::EXCESSIVE_LOAD)),
+            );
+        }
+    }
+}
+impl<Z: Synchronization, F: Clone> Terminal<Z, ReaderEnd<F>> {
+    pub fn settle_eviction(&self, mut observed: Option<ReadError<F>>) {
+        // A losing diagnostic must drop after releasing the terminal borrow.
+        self.0.with(|end| {
+            if let Some(end) = end {
+                end.finalize(&mut observed);
+            }
+        });
+    }
+    pub fn read_end(&self) -> ReadError<F> {
+        self.0.with(|end| {
+            let Some(end) = end else {
+                return ReadError::terminated(StreamCode::CANCELLED);
+            };
+            end.finalize(&mut None);
+            match end {
+                ReaderEnd::Final(error) => error.clone(),
+                ReaderEnd::Evicting => unreachable!("eviction finalized under the same borrow"),
+            }
+        })
+    }
+}
 pub(super) struct Reader<T: Transport, I, Z: Synchronization> {
-    pub slot: Slot<T::Receive, Z, Diagnostic<T, Z>>,
+    pub slot: Slot<T::Receive, Z, ReaderEnd<SharedTransportError<T>>>,
     pub header: SubgroupHeader,
     pub subgroup: Option<u64>,
     pub active: Option<mystia_wire::params::Location>,
@@ -163,7 +227,7 @@ pub(super) enum Position {
     Excluded,
 }
 pub(super) struct Writer<T: Transport, I, Z: Synchronization> {
-    pub slot: Slot<T::Send, Z, Diagnostic<T, Z>>,
+    pub slot: Slot<T::Send, Z, WriteError<SharedTransportError<T>>>,
     pub owner: RequestId,
     pub position: Position,
     pub expires: Option<I>,
@@ -182,7 +246,7 @@ pub(super) struct Plane<T: Transport, I, Z: Synchronization> {
     pub readers: BTreeMap<SlotId, Reader<T, I, Z>>,
     pub writers: BTreeMap<SlotId, Writer<T, I, Z>>,
     rejected: VecDeque<(TrackAlias, Option<I>)>,
-    packets: Packets<I, Z, Diagnostic<T, Z>>,
+    packets: Packets<I, Z, SharedTransportError<T>>,
 }
 impl<T: Transport, I, Z: Synchronization> Default for Plane<T, I, Z> {
     fn default() -> Self {
@@ -196,27 +260,39 @@ impl<T: Transport, I, Z: Synchronization> Default for Plane<T, I, Z> {
     }
 }
 impl<T: Transport, I, Z: Synchronization> Plane<T, I, Z> {
-    pub fn allocate(&mut self) -> SessionResult<T, Z, SlotId> {
+    pub fn allocate(&mut self) -> Result<SlotId, ExhaustedError> {
         let id = self.next;
-        self.next = id.checked_add(1).ok_or(SessionError::Exhausted)?;
+        self.next = id.checked_add(1).ok_or(ExhaustedError)?;
         Ok(SlotId(id))
-    }
-    pub fn has_reader(&self) -> bool {
-        self.readers.values().any(|r| !r.claimed && !r.unknown)
-    }
-    pub fn has_packet(&self) -> bool {
-        self.packets.ready()
     }
     pub fn stop(&mut self, id: SlotId, c: StreamCode, e: &mut Effects<T, Z>) {
         if let Some(r) = self.readers.remove(&id)
-            && let Some(rx) = r.slot.end(c, e)
+            && let Some(rx) = r.slot.end(ReaderEnd::Final(ReadError::terminated(c)), e)
         {
-            e.stop.push((rx, signal(c)))
+            e.stop(rx, c);
+        }
+    }
+    fn evict(&mut self, id: SlotId, e: &mut Effects<T, Z>) {
+        let Some(r) = self.readers.remove(&id) else {
+            return;
+        };
+        let mut slot = r.slot;
+        if r.claimed
+            && let Some(rx) = slot.io.take()
+        {
+            slot.terminal.0.with(|v| *v = Some(ReaderEnd::Evicting));
+            e.notify_io.extend(slot.waiter);
+            e.evict(rx, slot.terminal);
+        } else if let Some(rx) = slot.end(
+            ReaderEnd::Final(ReadError::terminated(StreamCode::EXCESSIVE_LOAD)),
+            e,
+        ) {
+            e.stop(rx, StreamCode::EXCESSIVE_LOAD)
         }
     }
     pub fn reset(&mut self, id: SlotId, c: StreamCode, e: &mut Effects<T, Z>) {
         if let Some(w) = self.writers.remove(&id) {
-            if let Some(tx) = w.slot.end(c, e) {
+            if let Some(tx) = w.slot.end(WriteError::terminated(c), e) {
                 e.reset.push((tx, signal(c)))
             }
             if let WriteStage::Waiting(task) = w.stage {
@@ -261,7 +337,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
     fn delivered(
         &mut self,
         id: SlotId,
-        outcome: Delivery<Diagnostic<T, Z>>,
+        outcome: Delivery<SharedTransportError<T>>,
         e: &mut Effects<T, Z>,
     ) {
         if let Some(w) = self.plane.writers.get(&id) {
@@ -379,7 +455,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             .unwrap_or_else(|| known.map_or(128, |r| r.priority));
         let p = &mut self.plane;
         if known.is_none() && (p.rejected.iter().any(|v| v.0 == alias) || self.cfg.unknown == 0) {
-            e.stop.push((rx, signal(StreamCode::CANCELLED)));
+            e.stop(rx, StreamCode::CANCELLED);
             return;
         }
         let over_unknown =
@@ -393,14 +469,14 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             if let Some((&id, r)) = lowest
                 && r.slot.priority >= priority
             {
-                p.stop(id, StreamCode::EXCESSIVE_LOAD, e)
+                p.evict(id, e)
             } else {
-                e.stop.push((rx, signal(StreamCode::EXCESSIVE_LOAD)));
+                e.stop(rx, StreamCode::EXCESSIVE_LOAD);
                 return;
             }
         }
         let Ok(id) = p.allocate() else {
-            e.stop.push((rx, signal(StreamCode::EXCESSIVE_LOAD)));
+            e.stop(rx, StreamCode::EXCESSIVE_LOAD);
             return;
         };
         p.readers.insert(
@@ -456,10 +532,19 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
         self.kick(e)
     }
 }
-type Accept<T: Transport> = impl Future<Output = core::result::Result<T::Receive, T::Error>>;
-#[define_opaque(Accept)]
+trait AcceptTask<T: Transport> {
+    type Future: Future<Output = core::result::Result<T::Receive, T::Error>>;
+    fn start(io: T) -> Self::Future;
+}
+impl<T: Transport> AcceptTask<T> for () {
+    type Future = impl Future<Output = core::result::Result<T::Receive, T::Error>>;
+    fn start(io: T) -> Self::Future {
+        async move { io.accept_unidirectional().await }
+    }
+}
+type Accept<T> = <() as AcceptTask<T>>::Future;
 fn accept<T: Transport>(io: T) -> Accept<T> {
-    async move { io.accept_unidirectional().await }
+    <() as AcceptTask<T>>::start(io)
 }
 enum Kind {
     Unknown,
@@ -471,36 +556,52 @@ struct Pending<R, I> {
     input: Input,
     at: Option<I>,
 }
-pub(super) type PendingAck<T, Z> = Task<Ack<<T as Transport>::Send, Z, Diagnostic<T, Z>>>;
-pub(super) type Ack<W: SendStream, Z: Synchronization, F> =
-    impl Future<Output = core::result::Result<mystia_transport::CommittedEnd, W::WriteError>>;
-#[define_opaque(Ack)]
-fn ack<W: SendStream, Z: Synchronization, F>(mut tx: W, terminal: Terminal<Z, F>) -> Ack<W, Z, F> {
-    async move {
-        let reset = {
-            let mut f = pin!(tx.all_data_committed());
-            poll_fn(|cx| {
-                if let Some(code) = terminal.0.with(|t| match t {
-                    Some(SessionError::Stream { code }) => Some(*code),
-                    _ => None,
-                }) {
-                    return Poll::Ready(Err(code));
-                }
-                f.as_mut().poll(cx).map(Ok)
-            })
-            .await
-        };
-        match reset {
-            Ok(v) => v,
-            Err(code) => {
-                tx.reset(signal(code))?;
-                Ok(mystia_transport::CommittedEnd::Reset {
-                    code: signal(code),
-                    app_offset: 0,
+pub(super) type PendingAck<T, Z> = Task<Ack<<T as Transport>::Send, Z, SharedTransportError<T>>>;
+pub(super) trait AckTask<W: SendStream, Z: Synchronization, F> {
+    type Future: Future<
+        Output = core::result::Result<mystia_transport::CommittedEnd, W::WriteError>,
+    >;
+    fn start(tx: W, terminal: Terminal<Z, WriteError<F>>) -> Self::Future;
+}
+impl<W: SendStream, Z: Synchronization, F> AckTask<W, Z, F> for () {
+    type Future =
+        impl Future<Output = core::result::Result<mystia_transport::CommittedEnd, W::WriteError>>;
+    fn start(mut tx: W, terminal: Terminal<Z, WriteError<F>>) -> Self::Future {
+        async move {
+            let reset = {
+                let mut f = pin!(tx.all_data_committed());
+                poll_fn(|cx| {
+                    if let Some(code) = terminal.0.with(|t| match t {
+                        Some(WriteError::Stream {
+                            source: StreamError { code },
+                        }) => Some(*code),
+                        _ => None,
+                    }) {
+                        return Poll::Ready(Err(code));
+                    }
+                    f.as_mut().poll(cx).map(Ok)
                 })
+                .await
+            };
+            match reset {
+                Ok(v) => v,
+                Err(code) => {
+                    tx.reset(signal(code))?;
+                    Ok(mystia_transport::CommittedEnd::Reset {
+                        code: signal(code),
+                        app_offset: 0,
+                    })
+                }
             }
         }
     }
+}
+pub(super) type Ack<W, Z, F> = <() as AckTask<W, Z, F>>::Future;
+fn ack<W: SendStream, Z: Synchronization, F>(
+    tx: W,
+    terminal: Terminal<Z, WriteError<F>>,
+) -> Ack<W, Z, F> {
+    <() as AckTask<W, Z, F>>::start(tx, terminal)
 }
 pub(super) struct Data<T: Transport, C: Clock> {
     accept: Task<Accept<T>>,
@@ -562,11 +663,14 @@ impl<T: Transport, C: Clock> Data<T, C> {
                     &mut p.rx,
                     cx,
                     |err| h.driver_read(err),
-                    |mut b| StreamType::try_from(decode_prefix(&mut b)?),
+                    |b| StreamType::try_from(decode_prefix(&mut b.as_slice())?),
                 ) {
                     Poll::Pending => {}
                     Poll::Ready(Ok(Some(kind))) => p.kind = Kind::Known(kind),
-                    Poll::Ready(Err(SessionError::Wire { source })) => {
+                    Poll::Ready(Err(InputFailure::Size(source))) => {
+                        return Err(ProtocolError::FieldSize { source }.into());
+                    }
+                    Poll::Ready(Err(InputFailure::Wire(source))) => {
                         return Err(source.into());
                     }
                     _ => {
@@ -609,14 +713,17 @@ impl<T: Transport, C: Clock> Data<T, C> {
                         &mut p.rx,
                         cx,
                         |err| h.driver_read(err),
-                        |mut b| SubgroupHeader::decode(flags, &mut b),
+                        |b| SubgroupHeader::decode(flags, &mut b.as_slice()),
                     ) {
                         Poll::Ready(Ok(Some(header))) => {
                             let rx = self.pending.remove(i).rx;
                             h.change(|s, e| s.receive(header, rx, now, alias_expiry, e));
                             continue;
                         }
-                        Poll::Ready(Err(SessionError::Wire { source })) => {
+                        Poll::Ready(Err(InputFailure::Size(source))) => {
+                            return Err(ProtocolError::FieldSize { source }.into());
+                        }
+                        Poll::Ready(Err(InputFailure::Wire(source))) => {
                             return Err(source.into());
                         }
                         Poll::Ready(_) => {
