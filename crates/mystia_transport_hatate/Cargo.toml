@@ -1,0 +1,62 @@
+[package]
+name = "mystia_transport_hatate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Thin WebTransport over HTTP/3 (hatate) adapter for mystia_transport"
+
+[dependencies]
+bytes = { workspace = true, features = ["std"] }
+hatate_connection = { workspace = true, features = ["std"] }
+hatate_connection_datagram = { workspace = true, features = ["std"] }
+hatate_connection_extended_connect = { workspace = true, features = ["std"] }
+hatate_connection_web_transport = { workspace = true, features = ["std"] }
+hatate_wire = { workspace = true, features = ["std"] }
+hatate_wire_web_transport = { workspace = true, features = ["std"] }
+iku_capsule.workspace = true
+iku_web_transport.workspace = true
+mystia_transport = { workspace = true, features = ["std"] }
+nitori_call = { workspace = true, features = ["std"] }
+nitori_io = { workspace = true, features = ["std"] }
+nitori_sync = { workspace = true, features = ["std"] }
+pin-project-lite.workspace = true
+sakuya_var_int.workspace = true
+snafu = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+hatate_connection = { workspace = true, features = ["std", "test-util"] }
+hatate_quic_sakuya.workspace = true
+hatate_wire_datagram = { workspace = true, features = ["std"] }
+hatate_wire_extended_connect = { workspace = true, features = ["std"] }
+iku_pseudo_headers_extended_connect.workspace = true
+iku_semantics.workspace = true
+iku_semantics_extended_connect.workspace = true
+iku_uri.workspace = true
+kasen_handshake = { workspace = true, features = ["std"] }
+mystia_session = { workspace = true, features = ["std"] }
+mystia_wire = { workspace = true, features = ["std"] }
+nitori_clock_tokio.workspace = true
+nitori_codec = { workspace = true, features = ["std"] }
+nitori_crypto.workspace = true
+nitori_crypto_aws_lc.workspace = true
+nitori_driver = { workspace = true, features = ["std"] }
+nitori_hetero.workspace = true
+sakuya_connection.workspace = true
+sakuya_connection_datagram.workspace = true
+sakuya_connection_defaults = { workspace = true, features = ["datagram", "reset_stream_at"] }
+sakuya_connection_handshake.workspace = true
+sakuya_connection_reset_stream_at.workspace = true
+sakuya_datagram_routing_v1.workspace = true
+sakuya_endpoint_v1.workspace = true
+sakuya_link.workspace = true
+sakuya_recovery_v1.workspace = true
+sakuya_sync_std.workspace = true
+sakuya_test_support = { workspace = true, features = ["driving"] }
+sakuya_wire.workspace = true
+sakuya_wire_v1.workspace = true
+sakuya_wire_datagram.workspace = true
+sakuya_wire_reset_stream_at.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
