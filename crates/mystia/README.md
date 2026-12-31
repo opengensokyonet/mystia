@@ -14,7 +14,7 @@ Media over QUIC Transport (MOQT, `draft-ietf-moq-transport-23`) for [Open Gensok
 | `transport` | yes | `mystia::transport` | [`mystia_transport`](https://docs.rs/mystia_transport) | Protocol-neutral stream and datagram session transport traits. |
 | `session` | yes | `mystia::session` | [`mystia_session`](https://docs.rs/mystia_session) | Bidirectional MOQT `draft-23` endpoint session driver and handles. Implies `wire` and `transport`. |
 | `transport-memory` | no | `mystia::transport_memory` | [`mystia_transport_memory`](https://docs.rs/mystia_transport_memory) | Deterministic in-memory peer-to-peer transport with fault injection. Implies `transport`. |
-| `std` | no | — | — | Forwards `std` to enabled `mystia_*` crates (`MutexSynchronization` / `Arc<Mutex<_>>`). |
+| `std` | no | — | — | Adds `MutexSynchronization` to enabled session and memory transport modules. Local synchronization remains available. |
 
 ## Installation
 
@@ -45,6 +45,8 @@ Use `mystia` for a single dependency covering all four protocol subcrates. Depen
 
 ## Quick start
 
+Choose synchronization separately for the transport and session. The example uses `RefCellSynchronization` on one thread. With `std`, use `pair::<MutexSynchronization>` and `Session::new::<MutexSynchronization, _, _>` for cross-thread use when the transport, clock, and stored diagnostics support it.
+
 **Runnable example** — establish a client/server MOQT `draft-23` session over `mystia::transport_memory`, poll both `SessionDriver` futures concurrently with a `SUBSCRIBE` + subgroup object exchange, and shut down cleanly.
 
 Direct Cargo dependencies:
@@ -59,7 +61,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 ```rust
 use bytes::Bytes;
-use mystia::session::{Config, Event, Role, Session, Track};
+use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, Track};
 use mystia::transport::SessionEnd;
 use mystia::transport_memory::{Config as MemoryConfig, Pair, pair};
 use mystia::wire::{
@@ -72,10 +74,10 @@ use nitori_clock_tokio::TokioClock;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let Pair { first, second } = pair(MemoryConfig::default());
+    let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
     let clock = TokioClock;
 
-    let (client_driver, client) = Session::new(
+    let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
         first,
         clock,
         Config {
@@ -83,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     )?;
-    let (server_driver, server) = Session::new(
+    let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
         second,
         clock,
         Config {

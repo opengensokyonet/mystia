@@ -32,7 +32,7 @@ Default `no_std + alloc` features (`wire`, `transport`, `session`):
 mystia = "0.1.0-alpha.1"
 ```
 
-With `std` (for `MutexSynchronization` / cross-thread handles) and the in-memory transport for local testing:
+With `std` and the in-memory transport for local testing:
 
 ```toml
 [dependencies]
@@ -47,6 +47,8 @@ mystia_transport = "0.1.0-alpha.1"
 ```
 
 ## Quick start
+
+Choose synchronization separately for the transport and session. The example uses `RefCellSynchronization` on one thread. With `std`, use `pair::<MutexSynchronization>` and `Session::new::<MutexSynchronization, _, _>` for cross-thread use when the transport, clock, and stored diagnostics support it.
 
 ### End-to-end MOQT `draft-23` session over `mystia::transport_memory`
 
@@ -64,7 +66,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 ```rust
 use bytes::Bytes;
-use mystia::session::{Config, Event, Role, Session, Track};
+use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, Track};
 use mystia::transport::SessionEnd;
 use mystia::transport_memory::{Config as MemoryConfig, Pair, pair};
 use mystia::wire::{
@@ -78,10 +80,10 @@ use nitori_clock_tokio::TokioClock;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let Pair { first, second } = pair(MemoryConfig::default());
+    let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
     let clock = TokioClock;
 
-    let (client_driver, client) = Session::new(
+    let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
         first,
         clock,
         Config {
@@ -89,7 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     )?;
-    let (server_driver, server) = Session::new(
+    let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
         second,
         clock,
         Config {

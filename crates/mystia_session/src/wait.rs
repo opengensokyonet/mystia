@@ -31,7 +31,7 @@ impl Waiters {
         fresh: &mut Option<Waker>,
         max: usize,
         e: &mut Effects<T, Z>,
-    ) -> Result<()> {
+    ) -> SessionResult<T, Z, ()> {
         if let Some(id) = *ticket {
             let row = self
                 .queue
@@ -117,7 +117,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         &self,
         key: Interest,
         mut get: impl FnMut(&mut State<T, C, Z>) -> Option<V>,
-    ) -> Result<V> {
+    ) -> SessionResult<T, Z, V> {
         let mut ticket = Ticket {
             h: self,
             key,
@@ -152,13 +152,13 @@ impl Drop for Notify {
     }
 }
 pub(super) struct Effects<T: Transport, Z: Synchronization> {
-    pub acks: Vec<Task<data::Ack<T::Send, Z>>>,
+    pub acks: Vec<data::PendingAck<T, Z>>,
     pub reset: Vec<(T::Send, u32)>,
     pub stop: Vec<(T::Receive, u32)>,
     pub parameters: Vec<Vec<Parameter>>,
     pub commands: Vec<request::Command>,
     pub packets: Vec<Datagram>,
-    pub deliveries: Vec<DeliveryReport>,
+    pub deliveries: Vec<DeliveryReport<Diagnostic<T, Z>>>,
     pub retired: Vec<Waker>,
     pub retired_io: Vec<alloc::sync::Arc<data::Registration>>,
     pub notify_io: Vec<alloc::sync::Arc<data::Registration>>,
@@ -187,7 +187,7 @@ impl<T: Transport, Z: Synchronization> Effects<T, Z> {
     }
 }
 impl<T: Transport, Z: Synchronization> Effects<T, Z> {
-    pub fn execute<C: Clock>(&mut self, h: &SessionHandle<T, C, Z>) {
+    pub fn execute<C: Clock>(mut self, h: &SessionHandle<T, C, Z>) {
         for mut ack in self.acks.drain(..) {
             // Its terminal flag was installed before the task was removed.
             let aborted = ack.as_mut().poll(&mut Context::from_waker(Waker::noop()));

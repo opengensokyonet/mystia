@@ -15,7 +15,7 @@ mystia_transport_memory = "0.1.0-alpha.1"
 nitori_io = "0.1.0-alpha.2"
 ```
 
-Enable `features = ["std"]` on `mystia_transport_memory` when sharing endpoints across threads (`Arc<Mutex<_>>` instead of single-threaded `Rc<RefCell<_>>`).
+Use `pair::<RefCellSynchronization>` for single-threaded endpoints with or without `std`. For cross-thread endpoints, enable `features = ["std"]` and call `pair::<MutexSynchronization>`. Streams and datagrams inherit the endpoint’s synchronization family.
 
 ## Quick start: pairing, bounded windows, and delayed acknowledgement
 
@@ -27,7 +27,7 @@ use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker};
 
 use mystia_transport::{CommittedEnd, SendStream, StreamCredit, StreamDirection, Transport};
-use mystia_transport_memory::{Config, Pair, pair};
+use mystia_transport_memory::{Config, Pair, RefCellSynchronization, pair};
 use nitori_io::{PollReadExt, PollWriteExt};
 
 fn poll_ready<F: Future>(fut: F) -> F::Output {
@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         unidirectional: 1,
         window: 2,
         fragment: NonZeroUsize::new(1).expect("non-zero"),

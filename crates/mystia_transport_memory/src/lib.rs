@@ -12,10 +12,9 @@
 //!
 //! # Feature flags
 //!
-//! - `std` *(opt-in)*: backs shared endpoint state with `Arc<Mutex<_>>` for
-//!   cross-thread use instead of single-threaded `Rc<RefCell<_>>`, and
-//!   enables `std` on `bytes`, `snafu`, `nitori_io`, `nitori_sync`, and
-//!   `mystia_transport`.
+//! - `std` *(opt-in)* adds `MutexSynchronization` for cross-thread use.
+//!   [`RefCellSynchronization`] stays single-threaded with or without `std`.
+//!   Streams and datagrams share the family selected in [`pair`].
 //!
 //! # Key items
 //!
@@ -50,9 +49,9 @@
 //!
 //! ```
 //! use mystia_transport::{CloseState, Transport};
-//! use mystia_transport_memory::{Config, Pair, pair};
+//! use mystia_transport_memory::{Config, Pair, RefCellSynchronization, pair};
 //!
-//! let Pair { first, second } = pair(Config::default());
+//! let Pair { first, second } = pair::<RefCellSynchronization>(Config::default());
 //! assert_eq!(first.close_state(), CloseState::Open);
 //! assert_eq!(second.close_state(), CloseState::Open);
 //! ```
@@ -64,8 +63,6 @@
 
 extern crate alloc;
 
-#[cfg(feature = "std")]
-extern crate std;
 use alloc::{
     collections::{BTreeMap, VecDeque},
     vec::Vec,
@@ -76,7 +73,10 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use mystia_transport::*;
-use nitori_sync::SharedState;
+#[cfg(feature = "std")]
+pub use nitori_sync::MutexSynchronization;
+pub use nitori_sync::RefCellSynchronization;
+use nitori_sync::{SharedState, Synchronization};
 use snafu::Snafu;
 mod datagram;
 mod pipe;
@@ -86,10 +86,7 @@ use pipe::Pipe;
 pub use pipe::{MemoryReceive, MemorySend};
 use wait::{Deferred, Event, Registration, Wait};
 
-#[cfg(feature = "std")]
-type Shared = alloc::sync::Arc<std::sync::Mutex<State>>;
-#[cfg(not(feature = "std"))]
-type Shared = alloc::rc::Rc<core::cell::RefCell<State>>;
+type Shared<Z> = <Z as Synchronization>::SharedState<State>;
 
 /// Per-direction limits. Stream slots include unaccepted streams and stay
 /// charged until both endpoints release their halves. The byte window is
@@ -221,7 +218,7 @@ impl PeerCode {
     }
 }
 type Result<T> = core::result::Result<T, MemoryError>;
-type Both = BidirectionalStream<MemoryReceive, MemorySend>;
+type Both<Z> = BidirectionalStream<MemoryReceive<Z>, MemorySend<Z>>;
 #[derive(Default)]
 struct Side {
     fail_reset: bool,
@@ -346,20 +343,35 @@ impl State {
     }
 }
 /// One endpoint. Clones share admission, stream queues and shutdown.
-#[derive(Clone)]
-pub struct MemoryTransport {
-    shared: Shared,
+pub struct MemoryTransport<Z: Synchronization> {
+    shared: Shared<Z>,
     side: usize,
 }
-/// Two connected endpoints with symmetric initial settings.
-pub struct Pair {
-    /// First endpoint.
-    pub first: MemoryTransport,
-    /// Second endpoint.
-    pub second: MemoryTransport,
+impl<Z: Synchronization> Clone for MemoryTransport<Z> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            side: self.side,
+        }
+    }
 }
-/// Construct a deterministic pair. The std feature uses a mutex for cross-thread use.
-pub fn pair(config: Config) -> Pair {
+/// Two connected endpoints with symmetric initial settings.
+pub struct Pair<Z: Synchronization> {
+    /// First endpoint.
+    pub first: MemoryTransport<Z>,
+    /// Second endpoint.
+    pub second: MemoryTransport<Z>,
+}
+/// Construct two endpoints sharing one state using the chosen synchronization family.
+///
+/// A local endpoint stays on its creating thread even when `std` is enabled.
+///
+/// ```compile_fail,E0277
+/// use mystia_transport_memory::{RefCellSynchronization, pair};
+/// fn require_send<T: Send>(_: T) {}
+/// require_send(pair::<RefCellSynchronization>(Default::default()).first);
+/// ```
+pub fn pair<Z: Synchronization>(config: Config) -> Pair<Z> {
     let sides = core::array::from_fn(|_| Side {
         limits: config.datagrams,
         ..Side::default()
@@ -372,7 +384,7 @@ pub fn pair(config: Config) -> Pair {
         streams: BTreeMap::new(),
         waiters: VecDeque::new(),
     };
-    let shared = Shared::new(state.into());
+    let shared = Z::share(state);
     Pair {
         first: MemoryTransport {
             shared: shared.clone(),
@@ -381,7 +393,7 @@ pub fn pair(config: Config) -> Pair {
         second: MemoryTransport { shared, side: 1 },
     }
 }
-impl MemoryTransport {
+impl<Z: Synchronization> MemoryTransport<Z> {
     /// Refuse the next FIN before changing the stream.
     pub fn fail_next_finish(&self) {
         self.shared.with(|s| s.sides[self.side].fail_finish = true)
@@ -457,7 +469,7 @@ impl MemoryTransport {
         } else {
             Event::Accept(side, d)
         };
-        let mut wait = Wait::new(&self.shared, event);
+        let mut wait = Wait::<Z>::new(&self.shared, event);
         poll_fn(|cx| {
             wait.poll(cx, |s, done| {
                 s.open()?;
@@ -505,17 +517,17 @@ impl MemoryTransport {
         })
         .await
     }
-    fn both(&self, id: u64) -> Both {
+    fn both(&self, id: u64) -> Both<Z> {
         Both {
             receive: MemoryReceive::new(self, id),
             send: MemorySend::new(self, id),
         }
     }
 }
-impl Transport for MemoryTransport {
+impl<Z: Synchronization> Transport for MemoryTransport<Z> {
     type Error = MemoryError;
-    type Receive = MemoryReceive;
-    type Send = MemorySend;
+    type Receive = MemoryReceive<Z>;
+    type Send = MemorySend<Z>;
     type DatagramError = MemoryError;
     fn classify_datagram_error(error: &MemoryError) -> DatagramErrorKind {
         match error {
@@ -526,11 +538,11 @@ impl Transport for MemoryTransport {
             _ => DatagramErrorKind::Other,
         }
     }
-    type Datagrams = MemoryDatagrams;
-    type OpenUnidirectional<'a> = impl Future<Output = Result<MemorySend>> + 'a;
-    type AcceptUnidirectional<'a> = impl Future<Output = Result<MemoryReceive>> + 'a;
-    type OpenBidirectional<'a> = impl Future<Output = Result<Both>> + 'a;
-    type AcceptBidirectional<'a> = impl Future<Output = Result<Both>> + 'a;
+    type Datagrams = MemoryDatagrams<Z>;
+    type OpenUnidirectional<'a> = impl Future<Output = Result<MemorySend<Z>>> + 'a;
+    type AcceptUnidirectional<'a> = impl Future<Output = Result<MemoryReceive<Z>>> + 'a;
+    type OpenBidirectional<'a> = impl Future<Output = Result<Both<Z>>> + 'a;
+    type AcceptBidirectional<'a> = impl Future<Output = Result<Both<Z>>> + 'a;
     type Close<'a> = impl Future<Output = Result<()>> + 'a;
     type Ended<'a> = impl Future<Output = SessionEnd<MemoryError>> + 'a;
     fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
@@ -545,7 +557,7 @@ impl Transport for MemoryTransport {
     fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
         async move { Ok(self.both(self.stream(1, false).await?)) }
     }
-    fn datagrams(&self) -> MemoryDatagrams {
+    fn datagrams(&self) -> MemoryDatagrams<Z> {
         MemoryDatagrams::new(self)
     }
     fn datagram_limits(
@@ -574,7 +586,7 @@ impl Transport for MemoryTransport {
     fn close(&self, code: u32, reason: Bytes) -> Self::Close<'_> {
         async move {
             let mut reason = Some(reason);
-            let mut wait = Wait::new(&self.shared, Event::Shutdown);
+            let mut wait = Wait::<Z>::new(&self.shared, Event::Shutdown);
             poll_fn(|cx| {
                 wait.poll(cx, |s, done| {
                     if let Some(value) = reason.take() {
@@ -607,7 +619,7 @@ impl Transport for MemoryTransport {
     }
     fn ended(&self) -> Self::Ended<'_> {
         async move {
-            let mut wait = Wait::new(&self.shared, Event::Shutdown);
+            let mut wait = Wait::<Z>::new(&self.shared, Event::Shutdown);
             poll_fn(|cx| {
                 wait.poll(cx, |s, _| match &s.shutdown {
                     Shutdown::Failed => Poll::Ready(SessionEnd::Failed(MemoryError::Closed {
@@ -643,7 +655,7 @@ impl Transport for MemoryTransport {
         }
     }
 }
-impl StreamCredit for MemoryTransport {
+impl<Z: Synchronization> StreamCredit for MemoryTransport<Z> {
     type WaitForCredit<'a> = impl Future<Output = Result<()>> + 'a;
     fn can_open(&self, d: StreamDirection) -> Result<bool> {
         self.shared.with(|s| {
@@ -657,7 +669,7 @@ impl StreamCredit for MemoryTransport {
     fn wait_for_credit(&self, d: StreamDirection) -> Self::WaitForCredit<'_> {
         async move {
             let d = direction(d);
-            let mut wait = Wait::new(&self.shared, Event::Credit(self.side, d));
+            let mut wait = Wait::<Z>::new(&self.shared, Event::Credit(self.side, d));
             poll_fn(|cx| {
                 wait.poll(cx, |s, _| {
                     s.open()?;
@@ -682,7 +694,7 @@ mod tests {
     use core::pin::pin;
     #[test]
     fn last_stream_id_exhausts_both_directions() {
-        let Pair { first, second } = pair(Config::default());
+        let Pair { first, second } = pair::<RefCellSynchronization>(Config::default());
         first.shared.with(|s| s.next = u64::MAX - 1);
         let mut cx = Context::from_waker(Waker::noop());
         let Poll::Ready(Ok(_stream)) = pin!(first.open_unidirectional()).poll(&mut cx) else {

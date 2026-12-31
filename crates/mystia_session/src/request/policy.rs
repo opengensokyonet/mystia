@@ -221,13 +221,13 @@ impl Tokens {
             !entry.deleting.is_some_and(|c| c.id == id)
         });
     }
-    fn apply(
+    fn apply<F>(
         &mut self,
         b: &Bytes,
         limit: u64,
         stream: RequestId,
         id: RequestId,
-    ) -> Result<Option<(u64, Bytes)>> {
+    ) -> Result<Option<(u64, Bytes)>, F> {
         let change = Change {
             stream,
             id,
@@ -301,7 +301,7 @@ impl Negotiated {
             {
                 match self
                     .tokens
-                    .apply(b.value(), self.cache, RequestId(0), RequestId(0))
+                    .apply::<!>(b.value(), self.cache, RequestId(0), RequestId(0))
                 {
                     Ok(_) => self.tokens.response(RequestId(0)),
                     Err(SessionError::TokenLimit { .. }) => (),
@@ -315,17 +315,17 @@ impl Negotiated {
         Ok(())
     }
 
-    pub(super) fn check(
+    pub(super) fn check<F>(
         &self,
         p: &[Parameter],
         mut ranges: [u64; 5],
         stream: RequestId,
         id: RequestId,
-    ) -> Result<(Tokens, [u64; 5])> {
+    ) -> Result<(Tokens, [u64; 5]), F> {
         let mut tokens = self.tokens.clone();
         let mut replaced = [false; 5];
         let mut seen = alloc::collections::BTreeSet::new();
-        let invalid = SessionError::FilterLimit {
+        let invalid = || SessionError::FilterLimit {
             limit: self.filters,
         };
         for v in p {
@@ -358,7 +358,7 @@ impl Negotiated {
                 _ => continue,
             };
             if self.filters == 0 {
-                return Err(invalid);
+                return Err(invalid());
             }
             const SUBGROUP_FILTER: u64 = 0x25;
             let i = (v.id() - SUBGROUP_FILTER) as usize;
@@ -379,14 +379,14 @@ impl Negotiated {
             }
             ranges[i] = ranges[i]
                 .checked_add(count.div_ceil(2))
-                .ok_or_else(|| invalid.clone())?;
+                .ok_or_else(invalid)?;
         }
         if ranges
             .iter()
             .try_fold(0u64, |a, n| a.checked_add(*n))
             .is_none_or(|n| n > self.filters)
         {
-            return Err(invalid);
+            return Err(invalid());
         }
         Ok((tokens, ranges))
     }

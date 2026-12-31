@@ -406,13 +406,10 @@ fn borrowed_endpoint_unwind_terminates_admission() {
 }
 #[test]
 fn explicit_local_synchronization_builds_in_both_feature_sets() {
-    let io = mem::pair(Default::default());
-    let (d, h) = Session::with_synchronization::<nitori_sync::RefCellSynchronization, _, _>(
-        io.first,
-        Clock::default(),
-        Config::default(),
-    )
-    .unwrap();
+    let io = mem::pair::<RefCellSynchronization>(Default::default());
+    let (d, h) =
+        Session::new::<RefCellSynchronization, _, _>(io.first, Clock::default(), Config::default())
+            .unwrap();
     drop(d);
     assert_eq!(h.end(), None);
     assert_eq!(
@@ -488,7 +485,7 @@ fn non_application_reset_keeps_its_original_code() {
 
 #[test]
 fn driver_unwind_revokes_waiters_and_timers_before_reentry() {
-    let io = mem::pair(Default::default());
+    let io = mem::pair::<RefCellSynchronization>(Default::default());
     let clock = Clock::default();
     let mut p = Pair {
         a: End::new(io.first, clock.clone(), Config::default()),
@@ -656,7 +653,7 @@ fn done_revokes_open_credit_wait_without_waiting_for_another_application_poll() 
 
 #[test]
 fn setup_transport_error_and_local_validation_remain_distinct() {
-    let pair = mem::pair(mem::Config {
+    let pair = mem::pair::<RefCellSynchronization>(mem::Config {
         datagrams: None,
         ..Default::default()
     });
@@ -665,12 +662,16 @@ fn setup_transport_error_and_local_validation_remain_distinct() {
         ..Default::default()
     };
     assert!(matches!(
-        Session::new(pair.first.clone(), Clock::default(), bad),
+        Session::new::<RefCellSynchronization, _, _>(pair.first.clone(), Clock::default(), bad),
         Err(StartError::Setup {
             source: SessionError::NoRequests
         })
     ));
-    let Err(err) = Session::new(pair.first, Clock::default(), Default::default()) else {
+    let Err(err) = Session::new::<RefCellSynchronization, _, _>(
+        pair.first,
+        Clock::default(),
+        Default::default(),
+    ) else {
         panic!("datagrams were disabled")
     };
     assert!(matches!(

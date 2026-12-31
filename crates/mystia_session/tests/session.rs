@@ -2,7 +2,10 @@
 use bytes::Bytes;
 use mystia_session::*;
 use mystia_transport::{Observation, ReceiveStream, SendStream, StreamDirection, Transport};
-use mystia_transport_memory::{self as mem, MemoryReceive, MemorySend, MemoryTransport as Io};
+use mystia_transport_memory as mem;
+type Io = mem::MemoryTransport<RefCellSynchronization>;
+type MemoryReceive = mem::MemoryReceive<RefCellSynchronization>;
+type MemorySend = mem::MemorySend<RefCellSynchronization>;
 use mystia_wire::{
     datagram::*, error_code::*, kvp::*, message::Message as M, params::Parameter as P, stream::*,
 };
@@ -113,18 +116,18 @@ fn ready<F: Future>(f: F) -> F::Output {
         Poll::Pending => panic!("unexpected pending"),
     }
 }
-type Handle = SessionHandle<Io, Clock>;
-type Req = Request<Io, Clock>;
+type Handle = SessionHandle<Io, Clock, RefCellSynchronization>;
+type Req = Request<Io, Clock, RefCellSynchronization>;
 struct End {
     io: Io,
     h: Handle,
-    d: SessionDriver<Io, Clock>,
+    d: SessionDriver<Io, Clock, RefCellSynchronization>,
     wake: Arc<Flag>,
     done: bool,
 }
 impl End {
     fn new(io: Io, c: Clock, cfg: Config) -> Self {
-        let (d, h) = Session::new(io.clone(), c, cfg).unwrap();
+        let (d, h) = Session::new::<RefCellSynchronization, _, _>(io.clone(), c, cfg).unwrap();
         Self {
             io,
             h,
@@ -159,7 +162,7 @@ struct Pair {
 }
 impl Pair {
     fn new(mem: mem::Config, cfg: Config) -> Self {
-        let pair = mem::pair(mem);
+        let pair = mem::pair::<RefCellSynchronization>(mem);
         let clock = Clock::default();
         let a = End::new(pair.first, clock.clone(), cfg.clone());
         let b = End::new(
@@ -249,7 +252,7 @@ fn packet(alias: u64) -> Datagram {
         },
     }
 }
-fn open(r: &Req) -> SubgroupWriter<Io, Clock> {
+fn open(r: &Req) -> SubgroupWriter<Io, Clock, RefCellSynchronization> {
     ready(r.open_subgroup(header(r.alias().unwrap().get()))).unwrap()
 }
 fn pair() -> Pair {
@@ -544,3 +547,6 @@ fn peer_close_waits_for_driver_completion() {
 mod commit;
 #[path = "session/lifecycle.rs"]
 mod lifecycle;
+
+#[path = "session/synchronization.rs"]
+mod synchronization;

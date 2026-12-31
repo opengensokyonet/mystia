@@ -392,8 +392,8 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
             {
                 let code = *code;
                 r.reject_updates(code, &mut s.peer.tokens, &mut e.commands);
-                let mut answer =
-                    Command::new(&failure(code), s.peer_limit).map_err(|_| Code::INTERNAL_ERROR)?;
+                let mut answer = Command::new::<!>(&failure(code), s.peer_limit)
+                    .map_err(|_| Code::INTERNAL_ERROR)?;
                 answer.commit = Commit::Answer;
                 r.updates[0].decision = Decision::Writing;
                 cmd = Some(answer);
@@ -406,7 +406,7 @@ fn step<T: Transport, C: Clock, Z: Synchronization>(
                 && !p.input.started()
                 && s.resetting == 0
             {
-                let mut done = Command::new(&r.done(status), s.peer_limit)
+                let mut done = Command::new::<!>(&r.done(status), s.peer_limit)
                     .map_err(|_| Code::INTERNAL_ERROR)?;
                 done.commit = Commit::Done;
                 cmd = Some(done);

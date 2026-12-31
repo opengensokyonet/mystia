@@ -3,22 +3,23 @@ use core::pin::Pin;
 use nitori_call::family_receiver;
 use nitori_io::{ReceiveItem, SendItem, Value};
 /// An independent datagram poll handle. Dropping it revokes the pending read.
-pub struct MemoryDatagrams {
+pub struct MemoryDatagrams<Z: Synchronization> {
     side: usize,
-    wait: Wait,
-    shared: Shared,
+    wait: Wait<Z>,
+    shared: Shared<Z>,
 }
-family_receiver!(impl [] for MemoryDatagrams);
-impl MemoryDatagrams {
-    pub(super) fn new(t: &MemoryTransport) -> Self {
+family_receiver!(impl [Z: Synchronization] for MemoryDatagrams<Z>);
+impl<Z: Synchronization> Unpin for MemoryDatagrams<Z> {}
+impl<Z: Synchronization> MemoryDatagrams<Z> {
+    pub(super) fn new(t: &MemoryTransport<Z>) -> Self {
         Self {
             side: t.side,
-            wait: Wait::new(&t.shared, Event::Datagram(t.side)),
+            wait: Wait::<Z>::new(&t.shared, Event::Datagram(t.side)),
             shared: t.shared.clone(),
         }
     }
 }
-impl MemoryTransport {
+impl<Z: Synchronization> MemoryTransport<Z> {
     /// Change the peer capacity observed by this endpoint on subsequent sends.
     pub fn set_datagram_limits(&self, limits: Option<DatagramLimits>) {
         self.shared.with(|s| s.sides[self.side].limits = limits)
@@ -35,7 +36,7 @@ impl MemoryTransport {
 fn charge(n: usize) -> Option<usize> {
     n.checked_add(size_of::<Bytes>())
 }
-impl ReceiveItem for MemoryDatagrams {
+impl<Z: Synchronization> ReceiveItem for MemoryDatagrams<Z> {
     type Item = Bytes;
     type Metadata = ();
     type Error = MemoryError;
@@ -64,7 +65,7 @@ impl ReceiveItem for MemoryDatagrams {
         })
     }
 }
-impl SendItem<Bytes, ()> for MemoryDatagrams {
+impl<Z: Synchronization> SendItem<Bytes, ()> for MemoryDatagrams<Z> {
     type Report = ();
     type Error = MemoryError;
     fn poll_send_item<'v>(

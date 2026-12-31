@@ -5,20 +5,20 @@ enum SendPhase {
     Committing,
     Cancelled,
 }
-enum Receipt {
+enum Receipt<F> {
     Submitting,
     Waiting,
-    Committed(Result<()>),
+    Committed(Result<(), F>),
     Cancelled,
 }
-struct Out<I, Z: Synchronization> {
+struct Out<I, Z: Synchronization, F> {
     id: SlotId,
     owner: RequestId,
     phase: SendPhase,
     object: Object,
     bytes: Bytes,
     expiry: Option<I>,
-    result: Shared<Z, Receipt>,
+    result: Shared<Z, Receipt<F>>,
 }
 struct In<I> {
     alias: TrackAlias,
@@ -27,11 +27,11 @@ struct In<I> {
     expires: Option<I>,
     unknown: bool,
 }
-pub(crate) struct Packets<I, Z: Synchronization> {
-    out: VecDeque<Out<I, Z>>,
+pub(crate) struct Packets<I, Z: Synchronization, F> {
+    out: VecDeque<Out<I, Z, F>>,
     incoming: VecDeque<In<I>>,
 }
-impl<I, Z: Synchronization> Default for Packets<I, Z> {
+impl<I, Z: Synchronization, F> Default for Packets<I, Z, F> {
     fn default() -> Self {
         Self {
             out: VecDeque::new(),
@@ -39,7 +39,7 @@ impl<I, Z: Synchronization> Default for Packets<I, Z> {
         }
     }
 }
-impl<I, Z: Synchronization> Packets<I, Z> {
+impl<I, Z: Synchronization, F> Packets<I, Z, F> {
     pub fn cancel<T: Transport>(
         &mut self,
         id: RequestId,
@@ -96,11 +96,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     /// Submit an object. Dropping the future withdraws a queued packet.
     /// Once a send poll begins its outcome is authoritative. Revoking a queued
     /// datagram ends only this publication ([`SessionError::PublicationEnded`]).
-    pub fn send_datagram(&self, d: Datagram) -> impl Future<Output = Result<()>> {
+    pub fn send_datagram(&self, d: Datagram) -> impl Future<Output = SessionResult<T, Z, ()>> {
         let started = self.h.clock.now();
         self.submit(d, started)
     }
-    async fn submit(&self, d: Datagram, started: C::Instant) -> Result<()> {
+    async fn submit(&self, d: Datagram, started: C::Instant) -> SessionResult<T, Z, ()> {
         let Datagram::Object {
             track_alias,
             group_id,
@@ -124,7 +124,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
             let mut limits = r.sender;
             limits.properties(props);
             let l = limits.combine(r.receiver);
-            Ok::<_, SessionError>(smaller(l.object, l.subgroup))
+            Ok::<_, SessionError<Diagnostic<T, Z>>>(smaller(l.object, l.subgroup))
         })?;
         let expiry = deadline(&self.h.clock, started, timeout);
         let result = Z::share(Receipt::Waiting);
@@ -169,7 +169,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
                     if q.len() >= s.cfg.datagrams {
                         return Poll::Ready(Err(SessionError::DatagramLimit));
                     }
-                    let fixed = core::mem::size_of::<Out<C::Instant, Z>>();
+                    let fixed = core::mem::size_of::<Out<C::Instant, Z, Diagnostic<T, Z>>>();
                     if q.iter()
                         .map(|p| p.bytes.len())
                         .chain(core::iter::once(bytes.len()))
@@ -206,7 +206,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
 }
 impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
     /// Receive a validated object datagram on a known alias.
-    pub async fn receive_datagram(&self) -> Result<Datagram> {
+    pub async fn receive_datagram(&self) -> SessionResult<T, Z, Datagram> {
         self.wait_for(Interest::Packet, |s| {
             let q = &mut s.plane.packets.incoming;
             let i = q.iter().position(|p| !p.unknown)?;
@@ -295,7 +295,10 @@ impl<T: Transport, C: Clock> Data<T, C> {
                     if known && !s.observe_packet(&packet, e) {
                         return;
                     }
-                    if s.cfg.check_property_size(decoded.property_size).is_err() {
+                    if s.cfg
+                        .check_property_size::<!>(decoded.property_size)
+                        .is_err()
+                    {
                         return;
                     }
                     let Some(charge) = properties

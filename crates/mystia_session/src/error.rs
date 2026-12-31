@@ -1,52 +1,51 @@
 use super::*;
 use alloc::sync::Arc;
-// SessionError is transport-independent. Erase only the owned diagnostic,
-// and recover its type at the originating session's take_failure boundary.
-#[cfg(feature = "std")]
-type Source = Box<dyn core::any::Any + Send>;
-#[cfg(not(feature = "std"))]
-type Source = Box<dyn core::any::Any>;
-/// Owns one diagnostic shared by all clones. Taking the source or dropping
-/// the last clone releases it immediately. No session lookup table is retained.
-#[derive(Clone)]
-pub struct FailureId {
+/// One owned diagnostic. The originating session can take it once across
+/// all clones. Dropping the last clone releases an unclaimed source.
+pub struct FailureId<S, Z: Synchronization> {
     owner: Arc<()>,
     key: Arc<()>,
-    source: Shared<SyncMode, Option<Source>>,
+    source: Shared<Z, Option<S>>,
 }
-impl FailureId {
-    pub(super) fn new<S>(owner: Arc<()>, source: S) -> Self
-    where
-        S: 'static + DiagnosticBound,
-    {
+impl<S, Z: Synchronization> Clone for FailureId<S, Z> {
+    fn clone(&self) -> Self {
+        Self {
+            owner: self.owner.clone(),
+            key: self.key.clone(),
+            source: self.source.clone(),
+        }
+    }
+}
+impl<S, Z: Synchronization> FailureId<S, Z> {
+    pub(super) fn new(owner: Arc<()>, source: S) -> Self {
         Self {
             owner,
             key: Arc::new(()),
-            source: SyncMode::share(Some(Box::new(source))),
+            source: Z::share(Some(source)),
         }
     }
-    pub(super) fn take<S: 'static>(&self, owner: &Arc<()>) -> Option<S> {
+    pub(super) fn take(&self, owner: &Arc<()>) -> Option<S> {
         if !Arc::ptr_eq(owner, &self.owner) {
             return None;
         }
-        let source = self.source.with(Option::take)?;
-        source.downcast::<S>().ok().map(|value| *value)
+        self.source.with(Option::take)
     }
 }
-impl core::fmt::Debug for FailureId {
+impl<S, Z: Synchronization> core::fmt::Debug for FailureId<S, Z> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FailureId").finish_non_exhaustive()
     }
 }
-impl PartialEq for FailureId {
+impl<S, Z: Synchronization> PartialEq for FailureId<S, Z> {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.key, &other.key)
     }
 }
-impl Eq for FailureId {}
-/// Application-visible failures. The driver returns the original transport end.
+impl<S, Z: Synchronization> Eq for FailureId<S, Z> {}
+/// Application-visible failures. See [`SessionResult`] for the diagnostic
+/// handle used by live sessions. Validation before startup uses `SessionError<!>`.
 #[derive(Debug, Clone, PartialEq, Eq, Snafu)]
-pub enum SessionError {
+pub enum SessionError<F> {
     /// The alias already names a token.
     DuplicateAlias {
         /// Alias number.
@@ -184,34 +183,34 @@ pub enum SessionError {
     /// Close failed.
     CloseFailed {
         /// Key of the original transport error.
-        failure: FailureId,
+        failure: F,
     },
     /// Open failed.
     OpenFailed {
         /// Key of the original transport error.
-        failure: FailureId,
+        failure: F,
     },
     /// Read failed.
     ReadFailed {
         /// Key of the original transport error.
-        failure: FailureId,
+        failure: F,
     },
     /// Write failed.
     WriteFailed {
         /// Key of the original transport error.
-        failure: FailureId,
+        failure: F,
     },
     /// A stream was reset with an unmapped transport code.
     TransportReset {
         /// Key of the original transport error.
-        failure: FailureId,
+        failure: F,
         /// Original transport signal.
         code: u64,
     },
     /// The peer stopped a stream with an unmapped transport code.
     TransportStop {
         /// Key of the original transport error.
-        failure: FailureId,
+        failure: F,
         /// Original transport signal.
         code: u64,
     },
@@ -265,7 +264,7 @@ pub enum SessionError {
     /// Datagram send.
     DatagramSend {
         /// Key of the original transport error.
-        failure: FailureId,
+        failure: F,
         /// Kind.
         kind: mystia_transport::DatagramErrorKind,
         /// Size.
@@ -298,7 +297,7 @@ pub enum StartError<E: core::error::Error + 'static> {
     #[snafu(transparent)]
     Setup {
         /// Specific validation rule.
-        source: SessionError,
+        source: SessionError<!>,
     },
     /// Datagram support was absent or the transport already ended.
     #[snafu(display("checking negotiated datagram support failed"))]
@@ -391,11 +390,11 @@ impl<T: Transport> core::error::Error for TransportError<T> {
 fn last_failure_handle_releases_its_source() {
     let owner = Arc::new(());
     let probe = Arc::new(());
-    let id = FailureId::new(owner.clone(), probe.clone());
+    let id = FailureId::<_, RefCellSynchronization>::new(owner.clone(), probe.clone());
     let other = id.clone();
     drop(id);
     assert_eq!(Arc::strong_count(&probe), 2);
-    assert!(other.take::<Arc<()>>(&Arc::new(())).is_none());
+    assert!(other.take(&Arc::new(())).is_none());
     drop(other);
     assert_eq!(Arc::strong_count(&probe), 1);
 }

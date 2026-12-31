@@ -217,7 +217,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             error = Some(RequestCode::DOES_NOT_EXIST)
         }
         if let Some(code) = error {
-            r.reject(code, self.peer_limit)
+            r.reject::<!>(code, self.peer_limit)
                 .map_err(|_| Code::INTERNAL_ERROR)?;
         }
         self.records.insert(id, r);
@@ -397,7 +397,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
                     .into());
                 }
                 for p in parameters {
-                    r.check_update_parameter(p, !r.publisher && r.track.is_some())
+                    r.check_update_parameter::<!>(p, !r.publisher && r.track.is_some())
                         .map_err(|_| WireError::InvalidParameter { id: p.id() })?;
                 }
                 let reject =

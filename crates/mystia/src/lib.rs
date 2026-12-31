@@ -35,8 +35,8 @@
 //!   `mystia_transport_memory` as `mystia::transport_memory`, providing a
 //!   deterministic in-memory peer-to-peer transport with fault injection.
 //! - `std` *(opt-in)*: forwards `std` to all enabled `mystia_*` crates,
-//!   selecting mutex-backed synchronization (`MutexSynchronization` in
-//!   `mystia_session` and `Arc<Mutex<_>>` in `mystia_transport_memory`).
+//!   adding `MutexSynchronization` alongside `RefCellSynchronization`.
+//!   Select each family explicitly at transport and session construction.
 //!
 //! # Module overview
 //!
@@ -64,9 +64,9 @@
 //! # #[cfg(feature = "transport-memory")]
 //! # fn main() {
 //! use mystia::transport::{CloseState, Transport};
-//! use mystia::transport_memory::{Config, Pair, pair};
+//! use mystia::transport_memory::{Config, Pair, RefCellSynchronization, pair};
 //!
-//! let Pair { first, second } = pair(Config::default());
+//! let Pair { first, second } = pair::<RefCellSynchronization>(Config::default());
 //! assert_eq!(first.close_state(), CloseState::Open);
 //! assert_eq!(second.close_state(), CloseState::Open);
 //! # }
@@ -87,7 +87,7 @@
 //!
 //! ```rust,ignore
 //! use bytes::Bytes;
-//! use mystia::session::{Config, Event, Role, Session, Track};
+//! use mystia::session::{Config, Event, RefCellSynchronization, Role, Session, Track};
 //! use mystia::transport::SessionEnd;
 //! use mystia::transport_memory::{Config as MemoryConfig, Pair, pair};
 //! use mystia::wire::{
@@ -100,10 +100,10 @@
 //!
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let Pair { first, second } = pair(MemoryConfig::default());
+//!     let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
 //!     let clock = TokioClock;
 //!
-//!     let (client_driver, client) = Session::new(
+//!     let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
 //!         first,
 //!         clock,
 //!         Config {
@@ -111,7 +111,7 @@
 //!             ..Default::default()
 //!         },
 //!     )?;
-//!     let (server_driver, server) = Session::new(
+//!     let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
 //!         second,
 //!         clock,
 //!         Config {

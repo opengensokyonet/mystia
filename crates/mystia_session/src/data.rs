@@ -10,7 +10,7 @@ pub(super) use packet::Packets;
 pub(crate) use track::{Facts, Gaps, Object, StagedHistory, StreamStart};
 
 impl Config {
-    pub(crate) fn check_property_size(&self, size: u64) -> Result<()> {
+    pub(crate) fn check_property_size<F>(&self, size: u64) -> Result<(), F> {
         if size > self.property_size {
             return Err(SessionError::PropertyLimit {
                 limit: self.property_size,
@@ -84,8 +84,8 @@ impl Limits {
         self.object.max(self.subgroup)
     }
 }
-pub(super) struct Terminal<Z: Synchronization>(pub Shared<Z, Option<SessionError>>);
-impl<Z: Synchronization> Clone for Terminal<Z> {
+pub(super) struct Terminal<Z: Synchronization, F>(pub Shared<Z, Option<SessionError<F>>>);
+impl<Z: Synchronization, F> Clone for Terminal<Z, F> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
@@ -123,13 +123,13 @@ impl Registration {
         }
     }
 }
-pub(super) struct Slot<S, Z: Synchronization> {
+pub(super) struct Slot<S, Z: Synchronization, F> {
     pub io: Option<S>,
-    pub terminal: Terminal<Z>,
+    pub terminal: Terminal<Z, F>,
     pub waiter: Option<Arc<Registration>>,
     pub priority: u8,
 }
-impl<S, Z: Synchronization> Slot<S, Z> {
+impl<S, Z: Synchronization, F> Slot<S, Z, F> {
     pub fn new(io: S, priority: u8) -> Self {
         Self {
             io: Some(io),
@@ -146,8 +146,8 @@ impl<S, Z: Synchronization> Slot<S, Z> {
         self.io
     }
 }
-pub(super) struct Reader<R, I, Z: Synchronization> {
-    pub slot: Slot<R, Z>,
+pub(super) struct Reader<T: Transport, I, Z: Synchronization> {
+    pub slot: Slot<T::Receive, Z, Diagnostic<T, Z>>,
     pub header: SubgroupHeader,
     pub subgroup: Option<u64>,
     pub active: Option<mystia_wire::params::Location>,
@@ -162,27 +162,27 @@ pub(super) enum Position {
     Prefix(Object),
     Excluded,
 }
-pub(super) struct Writer<W: SendStream, I, Z: Synchronization> {
-    pub slot: Slot<W, Z>,
+pub(super) struct Writer<T: Transport, I, Z: Synchronization> {
+    pub slot: Slot<T::Send, Z, Diagnostic<T, Z>>,
     pub owner: RequestId,
     pub position: Position,
     pub expires: Option<I>,
     pub group: u64,
     pub subgroup: Option<u64>,
-    pub stage: WriteStage<W, Z>,
+    pub stage: WriteStage<T, Z>,
 }
-pub(super) enum WriteStage<W: SendStream, Z: Synchronization> {
+pub(super) enum WriteStage<T: Transport, Z: Synchronization> {
     Open,
     Finished,
     Polling,
-    Waiting(Task<Ack<W, Z>>),
+    Waiting(PendingAck<T, Z>),
 }
 pub(super) struct Plane<T: Transport, I, Z: Synchronization> {
     next: u64,
-    pub readers: BTreeMap<SlotId, Reader<T::Receive, I, Z>>,
-    pub writers: BTreeMap<SlotId, Writer<T::Send, I, Z>>,
+    pub readers: BTreeMap<SlotId, Reader<T, I, Z>>,
+    pub writers: BTreeMap<SlotId, Writer<T, I, Z>>,
     rejected: VecDeque<(TrackAlias, Option<I>)>,
-    packets: Packets<I, Z>,
+    packets: Packets<I, Z, Diagnostic<T, Z>>,
 }
 impl<T: Transport, I, Z: Synchronization> Default for Plane<T, I, Z> {
     fn default() -> Self {
@@ -196,7 +196,7 @@ impl<T: Transport, I, Z: Synchronization> Default for Plane<T, I, Z> {
     }
 }
 impl<T: Transport, I, Z: Synchronization> Plane<T, I, Z> {
-    pub fn allocate(&mut self) -> Result<SlotId> {
+    pub fn allocate(&mut self) -> SessionResult<T, Z, SlotId> {
         let id = self.next;
         self.next = id.checked_add(1).ok_or(SessionError::Exhausted)?;
         Ok(SlotId(id))
@@ -258,7 +258,12 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             self.plane.reset(key, StreamCode::CANCELLED, e)
         }
     }
-    fn delivered(&mut self, id: SlotId, outcome: Delivery, e: &mut Effects<T, Z>) {
+    fn delivered(
+        &mut self,
+        id: SlotId,
+        outcome: Delivery<Diagnostic<T, Z>>,
+        e: &mut Effects<T, Z>,
+    ) {
         if let Some(w) = self.plane.writers.get(&id) {
             if self.deliveries.len() >= self.cfg.streams {
                 e.deliveries.extend(self.deliveries.pop_front());
@@ -466,15 +471,19 @@ struct Pending<R, I> {
     input: Input,
     at: Option<I>,
 }
-pub(super) type Ack<W: SendStream, Z: Synchronization> =
+pub(super) type PendingAck<T, Z> = Task<Ack<<T as Transport>::Send, Z, Diagnostic<T, Z>>>;
+pub(super) type Ack<W: SendStream, Z: Synchronization, F> =
     impl Future<Output = core::result::Result<mystia_transport::CommittedEnd, W::WriteError>>;
 #[define_opaque(Ack)]
-fn ack<W: SendStream, Z: Synchronization>(mut tx: W, terminal: Terminal<Z>) -> Ack<W, Z> {
+fn ack<W: SendStream, Z: Synchronization, F>(mut tx: W, terminal: Terminal<Z, F>) -> Ack<W, Z, F> {
     async move {
         let reset = {
             let mut f = pin!(tx.all_data_committed());
             poll_fn(|cx| {
-                if let Some(SessionError::Stream { code }) = terminal.0.with(|t| t.clone()) {
+                if let Some(code) = terminal.0.with(|t| match t {
+                    Some(SessionError::Stream { code }) => Some(*code),
+                    _ => None,
+                }) {
                     return Poll::Ready(Err(code));
                 }
                 f.as_mut().poll(cx).map(Ok)

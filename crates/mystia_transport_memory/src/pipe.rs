@@ -29,15 +29,15 @@ impl Pipe {
         self.buffer = VecDeque::new();
     }
 }
-struct Half {
-    shared: Shared,
+struct Half<Z: Synchronization> {
+    shared: Shared<Z>,
     id: u64,
     side: usize,
     sender: bool,
-    wait: Wait,
+    wait: Wait<Z>,
 }
-impl Half {
-    fn new(t: &MemoryTransport, id: u64, sender: bool) -> Self {
+impl<Z: Synchronization> Half<Z> {
+    fn new(t: &MemoryTransport<Z>, id: u64, sender: bool) -> Self {
         let side = if sender { t.side } else { 1 - t.side };
         let event = if sender {
             Event::Write(id, side)
@@ -49,7 +49,7 @@ impl Half {
             id,
             side,
             sender,
-            wait: Wait::new(&t.shared, event),
+            wait: Wait::<Z>::new(&t.shared, event),
         }
     }
     fn stop(&self, code: PeerCode) -> Result<()> {
@@ -126,7 +126,7 @@ impl State {
             .pipes[side])
     }
 }
-impl Drop for Half {
+impl<Z: Synchronization> Drop for Half<Z> {
     fn drop(&mut self) {
         let (id, side) = (self.id, self.side);
         change(&self.shared, |s, done| {
@@ -160,10 +160,11 @@ impl Drop for Half {
     }
 }
 /// Exclusive read cursor. Drop abandons unread data and signals the peer.
-pub struct MemoryReceive(Half);
-family_receiver!(impl [] for MemoryReceive);
-impl MemoryReceive {
-    pub(super) fn new(t: &MemoryTransport, id: u64) -> Self {
+pub struct MemoryReceive<Z: Synchronization>(Half<Z>);
+family_receiver!(impl [Z: Synchronization] for MemoryReceive<Z>);
+impl<Z: Synchronization> Unpin for MemoryReceive<Z> {}
+impl<Z: Synchronization> MemoryReceive<Z> {
+    pub(super) fn new(t: &MemoryTransport<Z>, id: u64) -> Self {
         Self(Half::new(t, id, false))
     }
     /// Inject a STOP_SENDING, including an unmapped transport code.
@@ -202,7 +203,7 @@ impl MemoryReceive {
         })
     }
 }
-impl Read for MemoryReceive {
+impl<Z: Synchronization> Read for MemoryReceive<Z> {
     type Metadata = ();
     type Error = MemoryError;
     fn poll_read<'v, B: BufMut + ?Sized>(
@@ -224,7 +225,7 @@ impl Read for MemoryReceive {
         })))
     }
 }
-impl ReadChunk for MemoryReceive {
+impl<Z: Synchronization> ReadChunk for MemoryReceive<Z> {
     type Chunk = Bytes;
     fn poll_read_chunk<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
@@ -245,7 +246,7 @@ impl ReadChunk for MemoryReceive {
             })
     }
 }
-impl Skip for MemoryReceive {
+impl<Z: Synchronization> Skip for MemoryReceive<Z> {
     type Count = usize;
     fn poll_skip<'v, M: nitori_io::Min<usize, Output = usize> + Clone>(
         host: Pin<&mut Self::ReceiverView<'v>>,
@@ -261,7 +262,7 @@ impl Skip for MemoryReceive {
             .map_ok(|v| v.map(|b| b.len()))
     }
 }
-impl ReceiveStream for MemoryReceive {
+impl<Z: Synchronization> ReceiveStream for MemoryReceive<Z> {
     type ReadError = MemoryError;
     fn stop_sending(&mut self, code: u32) -> Result<()> {
         self.inject_stop(PeerCode::Application(code.into()))
@@ -274,10 +275,11 @@ impl ReceiveStream for MemoryReceive {
     }
 }
 /// Sending direction. Drop before a terminal signal simulates a zero-code reset.
-pub struct MemorySend(Half);
-family_receiver!(impl [] for MemorySend);
-impl MemorySend {
-    pub(super) fn new(t: &MemoryTransport, id: u64) -> Self {
+pub struct MemorySend<Z: Synchronization>(Half<Z>);
+family_receiver!(impl [Z: Synchronization] for MemorySend<Z>);
+impl<Z: Synchronization> Unpin for MemorySend<Z> {}
+impl<Z: Synchronization> MemorySend<Z> {
+    pub(super) fn new(t: &MemoryTransport<Z>, id: u64) -> Self {
         Self(Half::new(t, id, true))
     }
     /// Inject a peer-visible reset with a raw transport or application code.
@@ -285,7 +287,7 @@ impl MemorySend {
         self.0.reset(code, 0, 0)
     }
 }
-impl Write<()> for MemorySend {
+impl<Z: Synchronization> Write<()> for MemorySend<Z> {
     type Error = MemoryError;
     type Report = ();
     fn poll_write<'v, B: Buf + ?Sized>(
@@ -330,7 +332,7 @@ impl Write<()> for MemorySend {
         result
     }
 }
-impl SendStream for MemorySend {
+impl<Z: Synchronization> SendStream for MemorySend<Z> {
     type WriteError = MemoryError;
     type AllDataCommitted<'a> = impl Future<Output = Result<CommittedEnd>> + 'a;
     type Stopped<'a> = impl Future<Output = Observation<MemoryError>> + 'a;
@@ -366,7 +368,7 @@ impl SendStream for MemorySend {
     fn all_data_committed(&self) -> Self::AllDataCommitted<'_> {
         async move {
             let (id, side) = (self.0.id, self.0.side);
-            let mut wait = Wait::new(&self.0.shared, Event::Ack(id, side));
+            let mut wait = Wait::<Z>::new(&self.0.shared, Event::Ack(id, side));
             poll_fn(|cx| {
                 wait.poll(cx, |s, _| {
                     if core::mem::take(&mut s.sides[side].fail_ack) {
@@ -388,7 +390,7 @@ impl SendStream for MemorySend {
     fn stopped(&self) -> Self::Stopped<'_> {
         async move {
             let (id, side) = (self.0.id, self.0.side);
-            let mut wait = Wait::new(&self.0.shared, Event::Stop(id, side));
+            let mut wait = Wait::<Z>::new(&self.0.shared, Event::Stop(id, side));
             poll_fn(|cx| {
                 wait.poll(cx, |s, _| match s.pipe(id, side) {
                     Err(e) => Poll::Ready(Observation::Failed(e)),
@@ -407,7 +409,7 @@ impl SendStream for MemorySend {
         }
     }
 }
-impl ReliableReset for MemorySend {
+impl<Z: Synchronization> ReliableReset for MemorySend<Z> {
     fn supports_reliable_reset(&self) -> bool {
         self.0.shared.with(|s| s.config.reliable_reset)
     }

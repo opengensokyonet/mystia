@@ -229,7 +229,7 @@ pub(super) struct Command {
     timeout: Option<u64>,
 }
 impl Command {
-    fn new(m: &Message, limit: u64) -> Result<Self> {
+    fn new<F>(m: &Message, limit: u64) -> Result<Self, F> {
         Ok(Self {
             bytes: frame(m, limit)?,
             commit: Commit::Other,
@@ -381,7 +381,7 @@ impl<I, Z: Synchronization> Record<I, Z> {
             }
         }
     }
-    fn include_largest(&self, p: &mut Vec<Parameter>) -> Result<()> {
+    fn include_largest<F>(&self, p: &mut Vec<Parameter>) -> Result<(), F> {
         if let Some(minimum) = self.largest
             && p.iter()
                 .any(|v| matches!(v,Parameter::LargestObject(l) if *l<minimum))
@@ -409,7 +409,7 @@ impl<I, Z: Synchronization> Record<I, Z> {
     fn namespace(&self) -> bool {
         matches!(self.initial, Message::PublishNamespace { .. })
     }
-    fn check_update_parameter(&self, p: &Parameter, from_publisher: bool) -> Result<()> {
+    fn check_update_parameter<F>(&self, p: &Parameter, from_publisher: bool) -> Result<(), F> {
         use Parameter::*;
         match p {
             AuthorizationToken(_) => (),
@@ -551,7 +551,7 @@ impl<I, Z: Synchronization> Record<I, Z> {
             self.phase = Phase::UpdateFailed
         }
     }
-    fn reject(&mut self, code: RequestCode, limit: u64) -> Result<()> {
+    fn reject<F>(&mut self, code: RequestCode, limit: u64) -> Result<(), F> {
         let mut err = failure(code);
         if code == RequestCode::UNSUPPORTED_EXTENSION
             && let Message::Publish {
@@ -581,7 +581,7 @@ fn shared_update_budget_charges_one_body_and_two_parameter_indexes() {
     let exact =
         body + size_of::<Update>() + 2 * size_of::<Parameter>() + size_of::<(Event, usize)>();
     for limit in [exact, exact - 1] {
-        let r = Record::<(), SyncMode>::new(
+        let r = Record::<(), RefCellSynchronization>::new(
             Message::PublishNamespace {
                 request_id: 0,
                 namespace: vec![],
@@ -622,8 +622,8 @@ fn shared_update_budget_charges_one_body_and_two_parameter_indexes() {
 }
 
 #[cfg(test)]
-fn updates_with_fill() -> Record<(), SyncMode> {
-    let mut r = Record::<(), SyncMode>::new(
+fn updates_with_fill() -> Record<(), RefCellSynchronization> {
+    let mut r = Record::<(), RefCellSynchronization>::new(
         Message::Publish {
             request_id: 0,
             namespace: vec![],

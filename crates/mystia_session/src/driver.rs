@@ -130,7 +130,7 @@ fn closing<T: Transport>(io: T, code: Code, reason: Bytes) -> Closing<T> {
 /// The driver resolves to a transport SessionEnd. A failed close shares its
 /// original error with the application close operation through an Arc.
 #[must_use = "poll the driver alongside the underlying transport"]
-pub struct SessionDriver<T: Transport, C: Clock + 'static, Z: Synchronization = SyncMode> {
+pub struct SessionDriver<T: Transport, C: Clock + 'static, Z: Synchronization> {
     h: SessionHandle<T, C, Z>,
     tree: Option<Driver<Tree<T, C>>>,
     ready: Arc<AtomicU8>,
@@ -320,7 +320,7 @@ impl<T: Transport, C: Clock + 'static, Z: Synchronization> SessionDriver<T, C, Z
         }
         Ok(())
     }
-    fn shutdown(&mut self, mut completion: Option<Completion>) {
+    fn shutdown(&mut self, mut completion: Option<Completion<Diagnostic<T, Z>>>) {
         self.h.change(|s, e| {
             if s.completion.is_none() {
                 s.completion = completion.take();

@@ -350,7 +350,7 @@ fn reset_allows_a_continuation_without_first_object() {
 
 // The peer's datagram wake runs inside the transport's send poll.
 // Keep the future alive across this reentrant callback.
-type Sending = Pin<Box<dyn Future<Output = Result<(), SessionError>>>>;
+type Sending = Pin<Box<dyn Future<Output = SessionResult<Io, RefCellSynchronization, ()>>>>;
 thread_local! {
     static SENDING: std::cell::RefCell<Option<(Handle,Sending)>> = const { std::cell::RefCell::new(None) };
 }
@@ -699,7 +699,7 @@ fn close_wait_limit_does_not_commit_and_committed_close_stops_admission() {
 }
 
 thread_local! {
-    static RETRY:std::cell::RefCell<Option<SubgroupWriter<Io,Clock>>> = const {std::cell::RefCell::new(None)};
+    static RETRY:std::cell::RefCell<Option<SubgroupWriter<Io,Clock,RefCellSynchronization>>> = const {std::cell::RefCell::new(None)};
 }
 struct FinishWhileSending(AtomicUsize);
 impl Wake for FinishWhileSending {

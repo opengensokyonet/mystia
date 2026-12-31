@@ -5,7 +5,7 @@ use driver::due;
 use mystia_wire::vi64::{VarIntField, decode_prefix};
 use nitori_codec::prelude::*;
 
-pub(super) fn frame(m: &Message, limit: u64) -> Result<Bytes> {
+pub(super) fn frame<F>(m: &Message, limit: u64) -> Result<Bytes, F> {
     let mut out = Vec::new();
     out.sync_encode_unpin(m.frame(limit)?)
         .map_err(|_| SessionError::EncodeFrame)?;
@@ -162,13 +162,13 @@ impl Input {
     pub fn started(&self) -> bool {
         !self.buf.is_empty()
     }
-    pub fn poll<R: ReceiveStream, V>(
+    pub fn poll<R: ReceiveStream, V, F>(
         &mut self,
         rx: &mut R,
         cx: &mut Context<'_>,
-        mut failed: impl FnMut(R::ReadError) -> SessionError,
+        mut failed: impl FnMut(R::ReadError) -> SessionError<F>,
         mut parse: impl FnMut(&[u8]) -> core::result::Result<V, WireError>,
-    ) -> Poll<Result<Option<V>>> {
+    ) -> Poll<Result<Option<V>, F>> {
         for _ in 0..64 {
             if self.missing == 0 {
                 match parse(&self.buf) {
@@ -203,7 +203,7 @@ impl Input {
         rx: &mut R,
         cx: &mut Context<'_>,
         limit: u64,
-        failed: impl FnMut(R::ReadError) -> SessionError,
+        failed: impl FnMut(R::ReadError) -> SessionError<!>,
     ) -> Poll<Result<Option<DecodedMessage>>> {
         self.poll(rx, cx, failed, |mut b| {
             let id = decode_prefix(&mut b)?;
@@ -418,7 +418,7 @@ impl<T: Transport, C: Clock> Control<T, C> {
                 && tx.bytes.is_empty()
                 && let Some(m) = h.shared.with(|s| s.local_goaway.clone())
             {
-                tx.bytes = frame(&m, 65535).map_err(|_| Code::INTERNAL_ERROR)?;
+                tx.bytes = frame::<!>(&m, 65535).map_err(|_| Code::INTERNAL_ERROR)?;
                 self.write = h.after(timeout);
                 self.goaway = true;
             }
@@ -547,7 +547,7 @@ fn output_preserves_stop_classification_for_write_and_fin() {
     let cx = &mut Context::from_waker(Waker::noop());
     for finish in [false, true] {
         for signal in [PeerCode::Application(23), PeerCode::Transport(45)] {
-            let io = pair(Default::default());
+            let io = pair::<RefCellSynchronization>(Default::default());
             let Poll::Ready(Ok(tx)) = pin!(io.first.open_unidirectional()).poll(cx) else {
                 panic!("open stalled")
             };

@@ -73,13 +73,15 @@ impl<T: Transport, C: Clock, Z: Synchronization> Drop for Registration<T, C, Z> 
         }))
     }
 }
-fn reset_code<Z: Synchronization>(t: &Terminal<Z>) -> u32 {
+fn reset_code<T: Transport, Z: Synchronization>(t: &Terminal<Z, Diagnostic<T, Z>>) -> u32 {
     match ended(t) {
         SessionError::Stream { code } => signal(code),
         _ => signal(StreamCode::CANCELLED),
     }
 }
-fn ended<Z: Synchronization>(t: &Terminal<Z>) -> SessionError {
+fn ended<T: Transport, Z: Synchronization>(
+    t: &Terminal<Z, Diagnostic<T, Z>>,
+) -> SessionError<Diagnostic<T, Z>> {
     t.0.with(|err| {
         err.clone().unwrap_or(SessionError::Stream {
             code: StreamCode::CANCELLED,
@@ -88,10 +90,10 @@ fn ended<Z: Synchronization>(t: &Terminal<Z>) -> SessionError {
 }
 
 /// One physical incoming subgroup with a snapshot of its subscription context.
-pub struct SubgroupReader<T: Transport, C: Clock, Z: Synchronization = SyncMode> {
+pub struct SubgroupReader<T: Transport, C: Clock, Z: Synchronization> {
     h: SessionHandle<T, C, Z>,
     key: SlotId,
-    terminal: Terminal<Z>,
+    terminal: Terminal<Z, Diagnostic<T, Z>>,
     cursor: Cursor,
     view: DirectAccess<StreamView>,
     header: SubgroupHeader,
@@ -103,7 +105,7 @@ pub struct SubgroupReader<T: Transport, C: Clock, Z: Synchronization = SyncMode>
 }
 impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
     /// Accept the next physical subgroup whose alias is established.
-    pub async fn accept_subgroup(&self) -> Result<SubgroupReader<T, C, Z>> {
+    pub async fn accept_subgroup(&self) -> SessionResult<T, Z, SubgroupReader<T, C, Z>> {
         let mut h = Some(self.clone());
         self.wait_for(Interest::Subgroup, |s| {
             let (&key, r) = s
@@ -180,8 +182,8 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
             &mut Cursor,
             &mut Context<'_>,
             &SessionHandle<T, C, Z>,
-        ) -> Poll<Result<V>>,
-    ) -> Poll<Result<V>> {
+        ) -> Poll<SessionResult<T, Z, V>>,
+    ) -> Poll<SessionResult<T, Z, V>> {
         let (target, relay) = data::Registration::pair(cx);
         let mut fresh = Some(target);
         let cx = &mut Context::from_waker(&relay);
@@ -228,11 +230,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         }
         v
     }
-    fn fail(&self, source: ProtocolError) -> SessionError {
+    fn fail(&self, source: ProtocolError) -> SessionError<Diagnostic<T, Z>> {
         self.h.change(|s, e| s.fail(source.clone(), e));
         SessionError::Protocol { source }
     }
-    async fn chunk(&mut self, max: NonZeroUsize) -> Result<Option<Bytes>> {
+    async fn chunk(&mut self, max: NonZeroUsize) -> SessionResult<T, Z, Option<Bytes>> {
         let _wait = Registration::new(&self.h, self.key, false);
         poll_fn(|cx| self.poll_chunk(cx, max)).await
     }
@@ -240,7 +242,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         &mut self,
         cx: &mut Context<'_>,
         max: NonZeroUsize,
-    ) -> Poll<Result<Option<Bytes>>> {
+    ) -> Poll<SessionResult<T, Z, Option<Bytes>>> {
         let n = self.cursor.remaining.min(max.get() as u64);
         let Some(n) = NonZeroUsize::new(n as usize) else {
             return Poll::Ready(Ok(None));
@@ -271,7 +273,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         fin: bool,
         active: bool,
         gaps: data::Gaps,
-    ) -> Result<()> {
+    ) -> SessionResult<T, Z, ()> {
         let a = TrackAlias(self.header.track_alias);
         self.h.change(|s, e| {
             let owner = s
@@ -310,7 +312,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
             result
         })
     }
-    async fn head(&mut self) -> Result<Option<ObjectHead>> {
+    async fn head(&mut self) -> SessionResult<T, Z, Option<ObjectHead>> {
         if self.eof {
             return Ok(None);
         }
@@ -377,7 +379,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupReader<T, C, Z> {
         }
     }
     /// Drain an abandoned payload and decode one head. None denotes clean FIN.
-    pub async fn next(&mut self) -> Result<Option<ObjectPayload<&mut Self>>> {
+    pub async fn next(&mut self) -> SessionResult<T, Z, Option<ObjectPayload<&mut Self>>> {
         Option::<ObjectPayload<&mut Self>>::decode_from(self).await
     }
 }
@@ -401,9 +403,9 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
     DecodeOn<&'x mut &'a mut SubgroupReader<T, C, Z>>
     for Option<ObjectPayload<&'a mut SubgroupReader<T, C, Z>>>
 {
-    type Error = SessionError;
+    type Error = SessionError<Diagnostic<T, Z>>;
     type Decoded = MaybeKeepsIo<Self>;
-    type DecodingOn = impl Future<Output = Result<Self::Decoded>>;
+    type DecodingOn = impl Future<Output = SessionResult<T, Z, Self::Decoded>>;
     fn decode_on(io: &'x mut &'a mut SubgroupReader<T, C, Z>) -> Self::DecodingOn {
         async move {
             let head = io.head().await?;
@@ -415,11 +417,11 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
 }
 impl<T: Transport, C: Clock, Z: Synchronization> ObjectPayload<&mut SubgroupReader<T, C, Z>> {
     /// Read at most one chunk without crossing the payload boundary.
-    pub async fn read_chunk(&mut self, max: NonZeroUsize) -> Result<Option<Bytes>> {
+    pub async fn read_chunk(&mut self, max: NonZeroUsize) -> SessionResult<T, Z, Option<Bytes>> {
         self.io.0.chunk(max).await
     }
     /// Collect the remaining payload up to an explicit application limit.
-    pub async fn collect(mut self, limit: usize) -> Result<Bytes> {
+    pub async fn collect(mut self, limit: usize) -> SessionResult<T, Z, Bytes> {
         if self.io.0.cursor.remaining > limit as u64 {
             return Err(SessionError::PayloadLimit { limit });
         }

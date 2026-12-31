@@ -60,7 +60,7 @@ executor!(ObjectPayload, SubgroupReader, io, false);
 executor!(ObjectPayloadSink, SubgroupWriter, 0, true);
 impl<T: Transport, C: Clock, Z: Synchronization> Read for Host<&mut SubgroupReader<T, C, Z>> {
     type Metadata = ();
-    type Error = SessionError;
+    type Error = SessionError<Diagnostic<T, Z>>;
     fn poll_read<'a, B: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'a>>,
         cx: &mut Context<'_>,

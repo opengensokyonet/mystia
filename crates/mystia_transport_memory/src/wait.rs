@@ -25,7 +25,10 @@ pub(super) struct Deferred {
     old: Vec<Waker>,
     pub bytes: Vec<Bytes>,
 }
-pub(super) fn change<T>(shared: &Shared, op: impl FnOnce(&mut State, &mut Deferred) -> T) -> T {
+pub(super) fn change<T>(
+    shared: &impl SharedState<State = State>,
+    op: impl FnOnce(&mut State, &mut Deferred) -> T,
+) -> T {
     let mut done = Deferred::default();
     let result = shared.with(|state| op(state, &mut done));
     for w in done.wake {
@@ -73,13 +76,13 @@ impl State {
             .extend(self.waiters.drain(..).filter_map(|r| r.waker))
     }
 }
-pub(super) struct Wait {
-    shared: Shared,
+pub(super) struct Wait<Z: Synchronization> {
+    shared: Shared<Z>,
     event: Event,
     key: Arc<()>,
 }
-impl Wait {
-    pub(super) fn new(shared: &Shared, event: Event) -> Self {
+impl<Z: Synchronization> Wait<Z> {
+    pub(super) fn new(shared: &Shared<Z>, event: Event) -> Self {
         Self {
             shared: shared.clone(),
             event,
@@ -129,7 +132,7 @@ impl Wait {
         })
     }
 }
-impl Drop for Wait {
+impl<Z: Synchronization> Drop for Wait<Z> {
     fn drop(&mut self) {
         change(&self.shared, |s, done| {
             if self.remove(s, done) && s.available(self.event) {

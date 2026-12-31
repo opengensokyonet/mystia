@@ -12,7 +12,7 @@ fn capacity_loss_reordering_and_close() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<RefCellSynchronization>(Config::default());
     let mut tx = a.datagrams();
     let mut rx = b.datagrams();
     let mut cx = Context::from_waker(Waker::noop());
@@ -87,7 +87,7 @@ fn queue_full_preserves_item_and_errors_are_classifiable() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         datagram_budget: size_of::<Bytes>(),
         ..Config::default()
     });
@@ -137,6 +137,9 @@ fn queue_full_preserves_item_and_errors_are_classifiable() {
         ),
         (MemoryError::OffsetOverflow, DatagramErrorKind::Other),
     ] {
-        assert_eq!(MemoryTransport::classify_datagram_error(&error), expected);
+        assert_eq!(
+            MemoryTransport::<RefCellSynchronization>::classify_datagram_error(&error),
+            expected
+        );
     }
 }

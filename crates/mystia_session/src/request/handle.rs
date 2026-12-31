@@ -1,6 +1,6 @@
 use super::*;
 /// A single request stream. Dropping a live request cancels it.
-pub struct Request<T: Transport, C: Clock, Z: Synchronization = SyncMode> {
+pub struct Request<T: Transport, C: Clock, Z: Synchronization> {
     pub(crate) h: SessionHandle<T, C, Z>,
     pub(crate) id: RequestId,
     pub(crate) generation: Generation,
@@ -35,7 +35,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })
     }
     /// Next event, or None after all terminal events were consumed.
-    pub async fn next(&mut self) -> Result<Option<Event>> {
+    pub async fn next(&mut self) -> SessionResult<T, Z, Option<Event>> {
         self.h
             .wait_for(Interest::Event(self.id), |s| {
                 let current = s
@@ -65,11 +65,15 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
             .await
     }
     /// Accept an initial request or the oldest pending update with empty parameters.
-    pub fn accept(&self) -> Result<()> {
+    pub fn accept(&self) -> SessionResult<T, Z, ()> {
         self.respond(vec![], empty())
     }
     /// Respond with SUBSCRIBE_OK or REQUEST_OK, allocating any new alias atomically.
-    pub fn respond(&self, parameters: Vec<Parameter>, properties: PropertyIndex) -> Result<()> {
+    pub fn respond(
+        &self,
+        parameters: Vec<Parameter>,
+        properties: PropertyIndex,
+    ) -> SessionResult<T, Z, ()> {
         let mut parameters = parameters;
         self.h.change(|s, e| {
             s.open()?;
@@ -163,7 +167,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })
     }
     /// Reject an initial request or the oldest pending update.
-    pub fn reject(&self, code: RequestCode) -> Result<()> {
+    pub fn reject(&self, code: RequestCode) -> SessionResult<T, Z, ()> {
         self.h.change(|s, e| {
             s.open()?;
             let r = s
@@ -198,7 +202,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })
     }
     /// Reject an unwanted publication and stop all unshared early data.
-    pub fn uninterested(&self) -> Result<()> {
+    pub fn uninterested(&self) -> SessionResult<T, Z, ()> {
         if !matches!(
             self.initial,
             Message::Publish { .. } | Message::PublishNamespace { .. }
@@ -215,7 +219,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         self.reject(RequestCode::UNINTERESTED)
     }
     /// Queue an update with a fresh session request ID.
-    pub fn update(&self, parameters: Vec<Parameter>) -> Result<RequestId> {
+    pub fn update(&self, parameters: Vec<Parameter>) -> SessionResult<T, Z, RequestId> {
         self.h.change(|s, e| {
             s.open()?;
             let r = s
@@ -263,14 +267,14 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
         })
     }
     /// Send a publisher state change without consuming update credit.
-    pub fn notify(&self, parameters: Vec<Parameter>) -> Result<()> {
+    pub fn notify(&self, parameters: Vec<Parameter>) -> SessionResult<T, Z, ()> {
         self.queue(Message::PublishStateNotify { parameters })
     }
     /// Initiate migration on a request received from the peer.
-    pub fn send_goaway(&self, uri: Bytes, timeout: u64) -> Result<()> {
+    pub fn send_goaway(&self, uri: Bytes, timeout: u64) -> SessionResult<T, Z, ()> {
         self.queue(Message::Goaway { uri, timeout })
     }
-    fn queue(&self, mut m: Message) -> Result<()> {
+    fn queue(&self, mut m: Message) -> SessionResult<T, Z, ()> {
         self.h.change(|s, e| {
             s.open()?;
             let r = s
@@ -316,7 +320,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     }
     /// Close outstanding data streams, discard queued datagrams and unwritten
     /// updates, and send PUBLISH_DONE after required replies.
-    pub fn publish_done(&self, status: PublishDoneCode) -> Result<()> {
+    pub fn publish_done(&self, status: PublishDoneCode) -> SessionResult<T, Z, ()> {
         self.h.change(|s, e| {
             s.open()?;
             let r = s
@@ -372,7 +376,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         &self,
         track: Track,
         parameters: Vec<Parameter>,
-    ) -> Result<Request<T, C, Z>> {
+    ) -> SessionResult<T, Z, Request<T, C, Z>> {
         self.initiate(false, |request_id, _| Message::Subscribe {
             request_id,
             namespace: track.namespace,
@@ -387,7 +391,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         track: Track,
         parameters: Vec<Parameter>,
         properties: PropertyIndex,
-    ) -> Result<Request<T, C, Z>> {
+    ) -> SessionResult<T, Z, Request<T, C, Z>> {
         self.initiate(true, |request_id, alias| Message::Publish {
             request_id,
             namespace: track.namespace,
@@ -403,7 +407,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         &self,
         namespace: Vec<Bytes>,
         parameters: Vec<Parameter>,
-    ) -> Result<Request<T, C, Z>> {
+    ) -> SessionResult<T, Z, Request<T, C, Z>> {
         self.initiate(false, |request_id, _| Message::PublishNamespace {
             request_id,
             namespace,
@@ -415,7 +419,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         &self,
         publish: bool,
         make: impl FnOnce(u64, u64) -> Message,
-    ) -> Result<Request<T, C, Z>> {
+    ) -> SessionResult<T, Z, Request<T, C, Z>> {
         // Reject locally invalid messages before consuming any transport
         // credit. Rebind both identifiers after a possibly pending open.
         let (id, alias, limit) = self.shared.with(|s| {
@@ -426,7 +430,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
             if s.records.values().filter(|r| r.local).count() >= s.cfg.requests {
                 return Err(SessionError::RequestLimit);
             }
-            Ok::<_, SessionError>((
+            Ok::<_, SessionError<Diagnostic<T, Z>>>((
                 s.next.ok_or(SessionError::Exhausted)?,
                 s.alias.map(|v| v.0),
                 s.peer_limit,
@@ -545,7 +549,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SessionHandle<T, C, Z> {
         result
     }
     /// Pull one new inbound request for authorization outside the session.
-    pub async fn accept_request(&self) -> Result<Request<T, C, Z>> {
+    pub async fn accept_request(&self) -> SessionResult<T, Z, Request<T, C, Z>> {
         let (id, generation, initial, inbox) = self
             .wait_for(Interest::Request, |s| {
                 let id = s.incoming.pop_front()?;

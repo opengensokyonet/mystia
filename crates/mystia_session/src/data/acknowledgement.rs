@@ -44,7 +44,7 @@ impl SendStream for Broken {
 }
 #[test]
 fn ack_does_not_erase_the_original_failure() {
-    let terminal = Terminal::<SyncMode>(SyncMode::share(None));
+    let terminal = Terminal::<RefCellSynchronization, !>(RefCellSynchronization::share(None));
     let mut task = core::pin::pin!(ack(Broken, terminal));
     assert!(matches!(
         task.as_mut().poll(&mut Context::from_waker(Waker::noop())),

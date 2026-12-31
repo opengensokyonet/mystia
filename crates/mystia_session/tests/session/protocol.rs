@@ -50,7 +50,7 @@ fn raw(cfg: Config, options: Vec<KeyValue>) -> Raw {
     raw_with(cfg, options, mem::Config::default())
 }
 fn raw_with(cfg: Config, options: Vec<KeyValue>, transport: mem::Config) -> Raw {
-    let pair = mem::pair(transport);
+    let pair = mem::pair::<RefCellSynchronization>(transport);
     let peer = pair.second;
     let clock = Clock::default();
     let mut end = End::new(
@@ -636,7 +636,7 @@ fn no_control_and_premature_control_fin() {
     let mem::Pair {
         first,
         second: _peer,
-    } = mem::pair(Default::default());
+    } = mem::pair::<RefCellSynchronization>(Default::default());
     let clock = Clock::default();
     let mut end = End::new(first, clock.clone(), Default::default());
     end.pump();
@@ -659,9 +659,9 @@ mod order;
 #[test]
 fn local_and_remote_setup_use_distinct_error_domains() {
     let options = vec![KeyValue::bytes(1.try_into().unwrap(), b(b"/bad%zz")).unwrap()];
-    let transport = mem::pair(Default::default());
+    let transport = mem::pair::<RefCellSynchronization>(Default::default());
     assert!(matches!(
-        Session::new(
+        Session::new::<RefCellSynchronization, _, _>(
             transport.first.clone(),
             Clock::default(),
             Config {

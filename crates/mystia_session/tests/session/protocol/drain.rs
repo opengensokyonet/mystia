@@ -285,7 +285,7 @@ fn charged_update_survives_event_consumption() {
 }
 #[test]
 fn setup_read_failure_has_its_own_source() {
-    let pair = mem::pair(Default::default());
+    let pair = mem::pair::<RefCellSynchronization>(Default::default());
     let mut end = End::new(pair.first, Clock::default(), Config::default());
     let mut ctrl = ready(pair.second.open_unidirectional()).unwrap();
     let setup = encode(M::Setup { options: vec![] });
@@ -445,7 +445,7 @@ pub(super) fn read_byte(rx: &mut MemoryReceive) -> Poll<Option<u8>> {
 }
 fn cross_done(cfg: mem::Config, prefix: bool) {
     let single_credit = cfg.window == 1;
-    let pair = mem::pair(cfg);
+    let pair = mem::pair::<RefCellSynchronization>(cfg);
     let peer = pair.second;
     let mut end = End::new(
         pair.first,

@@ -163,7 +163,7 @@ impl Facts {
     }
     // §§10.8–10.9. A claim can precede or follow the object that disproves it.
     // Group facts and object modes have independent eviction budgets.
-    fn check_history(&self, v: Object) -> Result<()> {
+    fn check_history<F>(&self, v: Object) -> Result<(), F> {
         let at = v.location;
         let gaps = v.gaps;
         let inconsistent = |old| matches!((gaps.group, old), (Some(a), Some(b)) if a != b);
@@ -206,7 +206,7 @@ impl Facts {
         }
         Ok(())
     }
-    fn check(&self, v: Object) -> Result<()> {
+    fn check<F>(&self, v: Object) -> Result<(), F> {
         let at = v.location;
         let id = at.object;
         let group = self.groups.get(&at.group);
@@ -321,12 +321,12 @@ pub(crate) struct Reservation {
     evict: Vec<(u64, Option<u64>)>,
 }
 impl Facts {
-    fn plan(
+    fn plan<F>(
         &self,
         v: Object,
         limit: usize,
         active: impl Fn(u64, Option<u64>) -> bool,
-    ) -> Result<Vec<(u64, Option<u64>)>> {
+    ) -> Result<Vec<(u64, Option<u64>)>, F> {
         self.check(v)?;
         let group = self.groups.get(&v.location.group);
         let need = usize::from(group.is_none())
@@ -383,7 +383,12 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             r.observe(group, object)
         }
     }
-    pub(crate) fn facts(&mut self, id: RequestId, object: Object, commit: bool) -> Result<()> {
+    pub(crate) fn facts(
+        &mut self,
+        id: RequestId,
+        object: Object,
+        commit: bool,
+    ) -> SessionResult<T, Z, ()> {
         let reservation = self.reserve_object(id, object)?;
         self.settle(reservation, commit)
     }
@@ -406,7 +411,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             .values()
             .any(|r| r.publisher == facts.publisher && r.track.as_ref() == Some(&facts.track))
     }
-    fn history_slot(&self) -> Result<Option<usize>> {
+    fn history_slot(&self) -> SessionResult<T, Z, Option<usize>> {
         if self.history.len() + self.staging.iter().filter(|v| v.replace.is_none()).count()
             < self.cfg.requests.saturating_mul(2)
         {
@@ -476,7 +481,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             }
         }
     }
-    pub(crate) fn reserve_object(&mut self, id: RequestId, object: Object) -> Result<Reservation> {
+    pub(crate) fn reserve_object(
+        &mut self,
+        id: RequestId,
+        object: Object,
+    ) -> SessionResult<T, Z, Reservation> {
         let r = self.records.get(&id).ok_or(SessionError::RequestEnded)?;
         let publisher = r.publisher;
         let track = r.track.as_ref().ok_or(SessionError::NotPublishing)?;
@@ -596,7 +605,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> State<T, C, Z> {
             self.fail(Code::INTERNAL_ERROR, e)
         }
     }
-    fn settle(&mut self, reservation: Reservation, commit: bool) -> Result<()> {
+    fn settle(&mut self, reservation: Reservation, commit: bool) -> SessionResult<T, Z, ()> {
         let Reservation {
             slot,
             discard,

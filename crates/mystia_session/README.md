@@ -6,6 +6,8 @@ Bidirectional Media over QUIC Transport (`draft-ietf-moq-transport-23`) endpoint
 
 ## Driving contract and operation model
 
+Choose synchronization separately for the transport and session. The example uses `RefCellSynchronization` on one thread. With `std`, use `pair::<MutexSynchronization>` and `Session::new::<MutexSynchronization, _, _>` for cross-thread use when the transport, clock, and stored diagnostics support it.
+
 - **Concurrent driver ownership**: `Session::new` takes a `Transport`, a `MonotonicClock + 'static`, and a `Config`, returning `(SessionDriver, SessionHandle)`. You **must** poll `SessionDriver` concurrently with application calls on `SessionHandle` and the underlying transport until shutdown completes (`SessionHandle::close`), otherwise no `SETUP`, request, subgroup, or datagram traffic can make progress. Dropping `SessionDriver` before transport completion ends pending closes with `SessionError::DriverDropped`.
 - **Explicit request authorization**: inbound requests arrive through `SessionHandle::accept_request()`. Keep the returned `Request` handle alive for the lifetime of the request (dropping it cancels the request) and call `accept()` / `respond(...)` or `reject(...)` explicitly.
 - **Session operations**:
@@ -39,7 +41,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 ```rust
 use bytes::Bytes;
-use mystia_session::{Config, Event, Role, Session};
+use mystia_session::{Config, Event, RefCellSynchronization, Role, Session};
 use mystia_transport::SessionEnd;
 use mystia_transport_memory::{Config as MemoryConfig, Pair, pair};
 use mystia_wire::{
@@ -51,10 +53,10 @@ use nitori_clock_tokio::TokioClock;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let Pair { first, second } = pair(MemoryConfig::default());
+    let Pair { first, second } = pair::<RefCellSynchronization>(MemoryConfig::default());
     let clock = TokioClock;
 
-    let (client_driver, client) = Session::new(
+    let (client_driver, client) = Session::new::<RefCellSynchronization, _, _>(
         first,
         clock,
         Config {
@@ -62,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     )?;
-    let (server_driver, server) = Session::new(
+    let (server_driver, server) = Session::new::<RefCellSynchronization, _, _>(
         second,
         clock,
         Config {

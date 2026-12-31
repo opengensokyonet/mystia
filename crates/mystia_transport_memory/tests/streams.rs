@@ -32,7 +32,7 @@ fn unaccepted_stream_and_byte_credit() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         unidirectional: 1,
         window: 2,
         fragment: 1.try_into().unwrap(),
@@ -76,7 +76,7 @@ fn cancel_notified_head_relays_only_a_live_slot() {
         let Pair {
             first: a,
             second: b,
-        } = pair(Config::default());
+        } = pair::<RefCellSynchronization>(Config::default());
         let mut head = Box::pin(b.accept_bidirectional());
         let mut next = Box::pin(b.accept_bidirectional());
         let c = Arc::new(Count::default());
@@ -101,7 +101,7 @@ fn idle_stop_and_replacement_release_registrations() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<RefCellSynchronization>(Config::default());
     let tx = ready(a.open_unidirectional()).unwrap();
     let mut rx = ready(b.accept_unidirectional()).unwrap();
     let mut first = Box::pin(tx.stopped());
@@ -127,7 +127,7 @@ fn reliable_prefix_and_delayed_commit() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         manual_ack: true,
         ..Config::default()
     });
@@ -165,7 +165,7 @@ fn reliable_prefix_and_delayed_commit() {
         panic!()
     };
     assert_eq!(
-        MemoryReceive::peer_reset_code(&err),
+        MemoryReceive::<RefCellSynchronization>::peer_reset_code(&err),
         Observation::Application(11)
     );
 }
@@ -174,7 +174,7 @@ fn held_close_survives_cancel() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         manual_close: true,
         ..Config::default()
     });
@@ -199,7 +199,7 @@ fn held_close_survives_cancel() {
 #[cfg(feature = "std")]
 #[test]
 fn reentrant_drop_and_wake() {
-    struct Reenter(MemoryTransport);
+    struct Reenter(MemoryTransport<MutexSynchronization>);
     impl Drop for Reenter {
         fn drop(&mut self) {
             assert_eq!(self.0.close_state(), CloseState::Open)
@@ -213,7 +213,7 @@ fn reentrant_drop_and_wake() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<MutexSynchronization>(Config::default());
     let mut f = Box::pin(b.accept_unidirectional());
     for _ in 0..2 {
         let w = Waker::from(Arc::new(Reenter(b.clone())));
@@ -231,13 +231,13 @@ fn transport_codes_are_not_application_zero() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<RefCellSynchronization>(Config::default());
     let mut tx = ready(a.open_unidirectional()).unwrap();
     let rx = ready(b.accept_unidirectional()).unwrap();
     rx.inject_stop(PeerCode::Transport(0)).unwrap();
     let err = tx.finish().unwrap_err();
     assert_eq!(
-        MemorySend::peer_stop_code(&err),
+        MemorySend::<RefCellSynchronization>::peer_stop_code(&err),
         Observation::Transport {
             code: 0,
             source: &err
@@ -270,7 +270,7 @@ fn cancelled_credit_wait_does_not_consume_capacity() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         bidirectional: 1,
         ..Config::default()
     });
@@ -294,7 +294,11 @@ fn cancelled_credit_wait_does_not_consume_capacity() {
     }
 }
 
-fn write_bytes(tx: &mut MemorySend, bytes: &[u8], w: &Waker) -> Poll<usize> {
+fn write_bytes<Z: nitori_sync::Synchronization>(
+    tx: &mut MemorySend<Z>,
+    bytes: &[u8],
+    w: &Waker,
+) -> Poll<usize> {
     let mut input = bytes;
     let poll = Pin::new(tx).poll_write(&mut Context::from_waker(w), &mut input, &());
     match poll {
@@ -309,7 +313,7 @@ fn write_bytes(tx: &mut MemorySend, bytes: &[u8], w: &Waker) -> Poll<usize> {
         _ => panic!("expected write or backpressure"),
     }
 }
-fn read_bytes(rx: &mut MemoryReceive, limit: usize) -> Vec<u8> {
+fn read_bytes<Z: nitori_sync::Synchronization>(rx: &mut MemoryReceive<Z>, limit: usize) -> Vec<u8> {
     let mut dst = vec![0; limit];
     let Poll::Ready(Ok(Some(segment))) = Pin::new(rx).poll_read(
         &mut Context::from_waker(Waker::noop()),
@@ -326,7 +330,7 @@ fn unaccepted_streams_share_directional_byte_credit() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         connection_window: Some(3),
         window: 2,
         ..Config::default()
@@ -360,7 +364,7 @@ fn shared_credit_returns_only_discarded_bytes() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         connection_window: Some(4),
         ..Config::default()
     });
@@ -391,7 +395,7 @@ fn stream_reordering_does_not_reorder_bytes() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<RefCellSynchronization>(Config::default());
     b.reverse_streams(true);
     let mut first = ready(a.open_unidirectional()).unwrap();
     let mut second = ready(a.open_unidirectional()).unwrap();
@@ -420,7 +424,7 @@ fn injected_session_ends_wake_waiters_and_preserve_causes() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<RefCellSynchronization>(Config::default());
     let tx = ready(a.open_unidirectional()).unwrap();
     let count = Arc::new(Count::default());
     let w = Waker::from(count.clone());
@@ -444,7 +448,7 @@ fn injected_session_ends_wake_waiters_and_preserve_causes() {
         let Pair {
             first: a,
             second: b,
-        } = pair(Config {
+        } = pair::<RefCellSynchronization>(Config {
             manual_close: true,
             ..Config::default()
         });
@@ -476,7 +480,7 @@ fn stream_handles_cross_threads() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<MutexSynchronization>(Config::default());
     let mut stream = ready(a.open_bidirectional()).unwrap();
     let peer = std::thread::spawn(move || {
         let mut peer = ready(b.accept_bidirectional()).unwrap();
@@ -496,7 +500,7 @@ fn send_stream_reports_can_be_combined_without_extra_bounds() {
         fn require_combine<R: nitori_io::Combine>() {}
         require_combine::<<S::Family as nitori_io::Write<()>>::Report>();
     }
-    check::<MemorySend>();
+    check::<MemorySend<RefCellSynchronization>>();
 }
 
 #[test]
@@ -505,7 +509,7 @@ fn injection_interrupts_a_held_close_and_wakes_both_ends() {
         let Pair {
             first: a,
             second: b,
-        } = pair(Config {
+        } = pair::<RefCellSynchronization>(Config {
             manual_close: true,
             ..Config::default()
         });
@@ -568,7 +572,7 @@ fn written_close_cannot_be_replaced_before_driver_completion() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         manual_close: true,
         ..Config::default()
     });
@@ -605,7 +609,7 @@ fn terminal_operations_are_idempotent_but_failures_are_not_success() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<RefCellSynchronization>(Config::default());
     let mut tx = ready(a.open_unidirectional()).unwrap();
     let mut rx = ready(b.accept_unidirectional()).unwrap();
     rx.stop_sending(3).unwrap();
@@ -635,7 +639,7 @@ fn closed_session_still_reports_errors_for_terminal_directions() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config::default());
+    } = pair::<RefCellSynchronization>(Config::default());
     let mut tx = ready(a.open_unidirectional()).unwrap();
     let mut rx = ready(b.accept_unidirectional()).unwrap();
     tx.finish().unwrap();
@@ -652,7 +656,7 @@ fn stop_releases_unread_reliable_prefix_exactly_once() {
     let Pair {
         first: a,
         second: b,
-    } = pair(Config {
+    } = pair::<RefCellSynchronization>(Config {
         connection_window: Some(4),
         ..Default::default()
     });

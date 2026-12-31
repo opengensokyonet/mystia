@@ -7,7 +7,7 @@ struct Loan<'a, T: Transport, C: Clock, Z: Synchronization> {
     owner: RequestId,
 }
 impl<'a, T: Transport, C: Clock, Z: Synchronization> Loan<'a, T, C, Z> {
-    fn acquire(h: &'a SessionHandle<T, C, Z>, owner: RequestId) -> Result<Self> {
+    fn acquire(h: &'a SessionHandle<T, C, Z>, owner: RequestId) -> SessionResult<T, Z, Self> {
         h.shared.with(|s| {
             s.open()?;
             let r = s
@@ -32,10 +32,10 @@ impl<T: Transport, C: Clock, Z: Synchronization> Drop for Loan<'_, T, C, Z> {
     }
 }
 /// Revocable sending end. An unfinished writer resets the stream on drop.
-pub struct SubgroupWriter<T: Transport, C: Clock, Z: Synchronization = SyncMode> {
+pub struct SubgroupWriter<T: Transport, C: Clock, Z: Synchronization> {
     pub(super) h: SessionHandle<T, C, Z>,
     pub(super) key: SlotId,
-    terminal: Terminal<Z>,
+    terminal: Terminal<Z, Diagnostic<T, Z>>,
     cursor: Cursor,
     pub(super) view: DirectAccess<StreamView>,
     pub(super) header: SubgroupHeader,
@@ -48,7 +48,10 @@ impl<T: Transport, C: Clock, Z: Synchronization> Request<T, C, Z> {
     /// Open one subgroup for this publication. The alias must match this request.
     /// Revocation while waiting for credit returns [`SessionError::PublicationEnded`].
     /// A temporary pause returns [`SessionError::NotPublishing`].
-    pub async fn open_subgroup(&self, header: SubgroupHeader) -> Result<SubgroupWriter<T, C, Z>> {
+    pub async fn open_subgroup(
+        &self,
+        header: SubgroupHeader,
+    ) -> SessionResult<T, Z, SubgroupWriter<T, C, Z>> {
         let explicit = match header.subgroup_id {
             SubgroupId::Zero => Some(0),
             SubgroupId::Explicit(n) => Some(n),
@@ -200,7 +203,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
         &mut self,
         cx: &mut Context<'_>,
         bytes: &mut B,
-    ) -> Poll<Result<Option<WriteSegment<()>>>> {
+    ) -> Poll<SessionResult<T, Z, Option<WriteSegment<()>>>> {
         let (target, relay) = data::Registration::pair(cx);
         let mut fresh = Some(target);
         let cx = &mut Context::from_waker(&relay);
@@ -282,7 +285,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
         }
         result
     }
-    async fn raw(&mut self, mut b: Bytes) -> Result<()> {
+    async fn raw(&mut self, mut b: Bytes) -> SessionResult<T, Z, ()> {
         let _wait = Registration::new(&self.h, self.key, true);
         while !b.is_empty() {
             poll_fn(|cx| self.write(cx, &mut b))
@@ -299,7 +302,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
             }
         })
     }
-    fn ensure_writable(&self) -> Result<()> {
+    fn ensure_writable(&self) -> SessionResult<T, Z, ()> {
         if self.complete {
             return Err(SessionError::WriterEnded);
         }
@@ -324,7 +327,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
     pub fn begin(
         &mut self,
         head: ObjectHead,
-    ) -> impl Future<Output = Result<ObjectPayloadSink<&mut Self>>> {
+    ) -> impl Future<Output = SessionResult<T, Z, ObjectPayloadSink<&mut Self>>> {
         let at = self.h.clock.now();
         async move {
             let host = Begin(head, at).encode_into(self).await?;
@@ -337,7 +340,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
         &mut self,
         head: ObjectHead,
         mut payload: impl Buf,
-    ) -> impl Future<Output = Result<()>> {
+    ) -> impl Future<Output = SessionResult<T, Z, ()>> {
         let length = head.length;
         let start = self.begin(head);
         async move {
@@ -357,7 +360,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
     /// Submit FIN and transfer ACK observation and timeout enforcement to the driver.
     /// A busy track leaves the writer open for retry. After success the
     /// writer is closed and the driver owns the endpoint.
-    pub fn finish(&mut self) -> Result<()> {
+    pub fn finish(&mut self) -> SessionResult<T, Z, ()> {
         self.ensure_writable()?;
         let now = self.h.clock.now();
         let _loan = Loan::acquire(&self.h, self.owner)
@@ -396,7 +399,7 @@ impl<T: Transport, C: Clock, Z: Synchronization> SubgroupWriter<T, C, Z> {
                 .map(|o| s.reserve_object(self.owner, o))
                 .transpose()?;
             let w = s.plane.writers.get_mut(&self.key).unwrap();
-            Ok::<_, SessionError>((
+            Ok::<_, SessionError<Diagnostic<T, Z>>>((
                 w.slot
                     .io
                     .take()
@@ -482,9 +485,9 @@ impl<'x, 'a, T: Transport, C: Clock, Z: Synchronization>
     EncodeOn<&'x mut &'a mut SubgroupWriter<T, C, Z>> for Begin<C::Instant>
 {
     type Output = Host<&'a mut SubgroupWriter<T, C, Z>>;
-    type Error = SessionError;
+    type Error = SessionError<Diagnostic<T, Z>>;
     type Encoded = MaybeKeepsIo<Self::Output>;
-    type EncodingOn = impl Future<Output = Result<Self::Encoded>>;
+    type EncodingOn = impl Future<Output = SessionResult<T, Z, Self::Encoded>>;
     fn encode_on(self, io: &'x mut &'a mut SubgroupWriter<T, C, Z>) -> Self::EncodingOn {
         async move {
             io.ensure_writable()?;
@@ -604,7 +607,7 @@ impl<S> Drop for ObjectPayloadSink<S> {
 }
 
 impl<T: Transport, C: Clock, Z: Synchronization> Write<()> for Host<&mut SubgroupWriter<T, C, Z>> {
-    type Error = SessionError;
+    type Error = SessionError<Diagnostic<T, Z>>;
     type Report = ();
     fn poll_write<'v, B: Buf + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'v>>,
@@ -636,11 +639,11 @@ impl<T: Transport, C: Clock, Z: Synchronization> ObjectPayloadSink<&mut Subgroup
         cx: &mut Context<'_>,
         src: &mut B,
         options: &(),
-    ) -> Poll<Result<Option<WriteSegment<()>>>> {
+    ) -> Poll<SessionResult<T, Z, Option<WriteSegment<()>>>> {
         Pin::new(&mut self.get_mut().0).poll_write(cx, src, options)
     }
     /// Send one application chunk, respecting the remaining declared length.
-    pub async fn write(&mut self, mut bytes: Bytes) -> Result<()> {
+    pub async fn write(&mut self, mut bytes: Bytes) -> SessionResult<T, Z, ()> {
         let _wait = Registration::new(&self.0.0.h, self.0.0.key, true);
         while !bytes.is_empty() {
             poll_fn(|cx| Pin::new(&mut *self).poll_write(cx, &mut bytes, &()))

@@ -26,7 +26,7 @@ fn sharp_connection_bound_includes_unaccepted_and_reverse_halves() {
             let mem::Pair {
                 first: a,
                 second: b,
-            } = mem::pair(small(cap));
+            } = mem::pair::<RefCellSynchronization>(small(cap));
             let mut streams: Vec<_> = (0..U)
                 .map(|_| ready(a.open_unidirectional()).unwrap())
                 .collect();
