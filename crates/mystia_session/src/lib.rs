@@ -168,8 +168,6 @@
 //! ```
 #![no_std]
 #![feature(impl_trait_in_assoc_type)]
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 #![recursion_limit = "512"]
 
 extern crate alloc;

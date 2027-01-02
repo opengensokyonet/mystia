@@ -1,8 +1,6 @@
 //! MOQT on an established draft-17 hatate WebTransport session.
 //! The host supplies the handshake result, runs the returned driver alongside
 //! HTTP/3 and QUIC, and chooses a timeout for waiting for the peer's FIN.
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 #![feature(impl_trait_in_assoc_type)]
 
 use bytes::Bytes;

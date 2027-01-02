@@ -1,3 +1,5 @@
+//! Variable-length integer and key-value codecs across segmented buffers and streams.
+
 use bytes::Bytes;
 use mystia_wire::{kvp::*, vi64::*};
 use nitori_call::DirectAccess;

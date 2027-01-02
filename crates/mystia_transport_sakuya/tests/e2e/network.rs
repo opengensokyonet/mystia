@@ -122,6 +122,8 @@ impl ConnectionIdGenerator for RandomConnectionIds {
     }
 }
 use kasen_handshake::extension::alpn::{ProtocolName, ProtocolNameList};
+
+/// Application errors and stream storage shared by the two QUIC endpoints.
 pub struct Choices;
 sakuya_connection_defaults::host_choices!(impl for Choices {
  common {
@@ -184,7 +186,10 @@ impl Default for Limits {
         }
     }
 }
+
+/// Listening address on the in-memory network.
 pub const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443);
+/// Client binding on the in-memory network.
 pub const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 50_000);
 
 /// A network in memory whose datagrams take 10 ms each way.
@@ -210,7 +215,9 @@ type EndpointParts = List![
     PassThroughPart<reset_stream_at::Part>
 ];
 
+/// Server-side QUIC stack with datagrams and reliable resets.
 pub struct ServerComposition;
+/// Client-side QUIC stack with datagrams and reliable resets.
 pub struct ClientComposition;
 sakuya_connection::composition!(impl Send for ServerComposition: server ServerChoices, [v1::Part, datagram::Part, reset_stream_at::Part]);
 sakuya_connection::composition!(impl Send for ClientComposition: client ClientChoices, [v1::Part, datagram::Part, reset_stream_at::Part]);
@@ -268,12 +275,18 @@ type Shared<C> = Arc<Mutex<Connection<C>>>;
 
 /// The handle of the established layer of a connection.
 pub type Established<C> = EstablishedLayerHandle<Shared<C>>;
+
+/// Keeps both endpoints and their drivers alive for an established connection.
 pub struct Pair {
+    /// Client side of the connection.
     pub client: Established<ClientComposition>,
+    /// Server side of the connection.
     pub server: Established<ServerComposition>,
     _tasks: JoinSet<()>,
     _endpoints: [Endpoint<Host>; 2],
 }
+
+/// Runs the test and its local tasks with a 20-second timeout.
 pub fn run(test: impl Future<Output = ()>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -285,13 +298,18 @@ pub fn run(test: impl Future<Output = ()>) {
             .expect("TLS/QUIC or application stalled")
     });
 }
+
+/// Connects with default limits and the given server datagram frame size.
 pub async fn connect(protocol: &'static [u8], peer: Option<VarInt>) -> Pair {
     with_limits(protocol, peer, Limits::default()).await
 }
+
+/// Negotiates the given application protocol with custom server limits.
 pub async fn with_limits(protocol: &'static [u8], peer: Option<VarInt>, limits: Limits) -> Pair {
     handshake(Some(protocol), peer, limits).await
 }
 
+/// Establishes a QUIC connection with optional ALPN and server datagram support.
 pub async fn handshake(
     protocol: Option<&'static [u8]>,
     peer: Option<VarInt>,

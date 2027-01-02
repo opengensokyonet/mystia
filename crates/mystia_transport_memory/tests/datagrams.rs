@@ -1,3 +1,5 @@
+//! Datagram queue limits, loss, reordering, and shutdown in the in-memory transport.
+
 use bytes::Bytes;
 use mystia_transport::*;
 use mystia_transport_memory::*;

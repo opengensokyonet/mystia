@@ -60,3 +60,6 @@ sakuya_wire_v1.workspace = true
 sakuya_wire_datagram.workspace = true
 sakuya_wire_reset_stream_at.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

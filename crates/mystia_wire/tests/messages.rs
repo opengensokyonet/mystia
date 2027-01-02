@@ -1,3 +1,5 @@
+//! Control message encoding, parameter validation, and error precedence.
+
 use mystia_wire::{WireError, message::*, params};
 use nitori_call::DirectAccess;
 use std::{

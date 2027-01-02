@@ -25,3 +25,6 @@ nitori_hetero.workspace = true
 nitori_io.workspace = true
 nitori_tlv.workspace = true
 snafu.workspace = true
+
+[lints]
+workspace = true

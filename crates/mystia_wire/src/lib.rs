@@ -52,8 +52,6 @@
 
 #![no_std]
 #![feature(impl_trait_in_assoc_type, const_trait_impl)]
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 extern crate alloc;
 #[cfg(test)]

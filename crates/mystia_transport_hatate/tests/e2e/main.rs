@@ -1,6 +1,4 @@
 //! TLS, QUIC, HTTP/3, Extended CONNECT, draft-17 WebTransport and MOQT.
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 #![recursion_limit = "512"]
 
 #[path = "../../../mystia_transport_sakuya/tests/e2e/contract.rs"]

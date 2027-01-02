@@ -33,3 +33,6 @@ mystia_session = { workspace = true, optional = true }
 mystia_transport = { workspace = true, optional = true }
 mystia_transport_memory = { workspace = true, optional = true }
 mystia_wire = { workspace = true, optional = true }
+
+[lints]
+workspace = true

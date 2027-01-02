@@ -2,8 +2,6 @@
 //! separately. Configure its application error as [`ApplicationCloseError`]
 //! (or a lossless wrapper), and include the DATAGRAM part. Advertising a
 //! nonzero receive limit and enabling reliable resets remain host decisions.
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 #![feature(impl_trait_in_assoc_type)]
 
 use bytes::Bytes;

@@ -31,8 +31,6 @@
 //! - Datagram diagnostics: [`DatagramLimitsError`] and [`DatagramErrorKind`].
 
 #![no_std]
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 extern crate alloc;
 #[cfg(test)]

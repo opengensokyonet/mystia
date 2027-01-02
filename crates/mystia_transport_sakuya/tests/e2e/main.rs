@@ -1,6 +1,4 @@
 //! Raw QUIC over an in-memory sakuya network with real TLS.
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 #![recursion_limit = "512"]
 mod contract;
 mod network;

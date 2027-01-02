@@ -75,6 +75,8 @@ pub(super) async fn read_one<R: ReceiveStream>(
         .await
         .map(|v| v.map(|s| s.chunk))
 }
+
+/// Exercises stream credit, cancellation, data transfer, and reset signaling.
 pub async fn streams<A: StreamCredit<Send: ReliableReset>, B: Transport>(client: &A, server: &B) {
     for direction in [
         StreamDirection::Bidirectional,
@@ -186,6 +188,7 @@ pub(super) async fn rejected_datagram<T: Transport>(
     assert_eq!(slot.unwrap().value.len(), size);
 }
 
+/// Runs a MOQT subscription over both subgroup streams and datagrams.
 pub async fn moqt<A: Transport, B: Transport>(a: A, b: B, web_transport: bool) {
     let limits = a.datagram_limits().unwrap();
     assert!(limits.guaranteed > 0 && limits.peer >= limits.guaranteed);

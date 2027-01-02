@@ -298,11 +298,11 @@ pub(super) fn start<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::{convert::Infallible, task::Waker};
+    use core::task::Waker;
 
     #[test]
     fn peer_fin_completes_only_an_already_admitted_close() {
-        type Error = TransportError<Infallible, Infallible, Infallible, Infallible>;
+        type Error = TransportError<!, !, !, !>;
         let state = Shared::<Error>::default();
         let mut completion = Completion {
             state: state.clone(),

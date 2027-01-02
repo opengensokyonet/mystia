@@ -1,3 +1,5 @@
+//! Object headers, properties, and status codes on datagrams and subgroup streams.
+
 use mystia_wire::{WireError, datagram::*, stream::*};
 #[test]
 fn flags_and_status() {

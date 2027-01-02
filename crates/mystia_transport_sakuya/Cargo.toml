@@ -44,3 +44,6 @@ sakuya_recovery_v1.workspace = true
 sakuya_sync_std.workspace = true
 sakuya_test_support = { workspace = true, features = ["driving"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

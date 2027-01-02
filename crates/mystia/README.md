@@ -2,7 +2,7 @@
 
 Media over QUIC Transport (MOQT, `draft-ietf-moq-transport-23`) for [Open Gensokyo Network](https://github.com/opengensokyonet), administratively supported by Starspun Works.
 
-`mystia` is a thin `no_std` (with `alloc`) umbrella crate re-exporting four protocol subcrates (`mystia_wire`, `mystia_transport`, `mystia_transport_memory`, and `mystia_session`) behind Cargo features, with `#![forbid(unsafe_code)]`.
+`mystia` is a thin `no_std` (with `alloc`) umbrella crate re-exporting four protocol subcrates (`mystia_wire`, `mystia_transport`, `mystia_transport_memory`, and `mystia_session`) behind Cargo features. The workspace forbids `unsafe` code.
 
 > **Early preview (`0.1.0-alpha.1`):** Experimental preview release tracking `draft-ietf-moq-transport-23`. Public APIs and wire formats may change before stability. Nightly Rust (`nightly-2026-12-22`) is required across consumer builds (even when depending on `mystia_transport` alone, which uses no nightly syntax itself but depends transitively on `nitori_call` and `nitori_io`). Concrete QUIC and WebTransport adapters are not included in this release.
 
